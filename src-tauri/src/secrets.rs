@@ -1,0 +1,99 @@
+//! Storage for SSH passwords and key passphrases.
+//!
+//! Secrets live in the OS credential store (the macOS Keychain), never in
+//! SQLite. Each secret is one Keychain item: service = the app identifier,
+//! account = `ssh-credential:<id>:<kind>`.
+
+use crate::error::{AppError, AppResult};
+
+const SERVICE: &str = "com.kubedaash.app";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretKind {
+    Password,
+    Passphrase,
+}
+
+impl SecretKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            SecretKind::Password => "password",
+            SecretKind::Passphrase => "passphrase",
+        }
+    }
+}
+
+fn account(credential_id: i64, kind: SecretKind) -> String {
+    format!("ssh-credential:{credential_id}:{}", kind.as_str())
+}
+
+pub trait SecretStore: Send + Sync {
+    fn set(&self, credential_id: i64, kind: SecretKind, value: &str) -> AppResult<()>;
+    fn get(&self, credential_id: i64, kind: SecretKind) -> AppResult<Option<String>>;
+    /// Deleting a secret that does not exist is not an error.
+    fn delete(&self, credential_id: i64, kind: SecretKind) -> AppResult<()>;
+}
+
+/// Tauri managed state wrapping the active store.
+pub struct Secrets(pub Box<dyn SecretStore>);
+
+/// Backed by the macOS Keychain (via the `keyring` crate).
+pub struct KeychainStore;
+
+impl KeychainStore {
+    fn entry(credential_id: i64, kind: SecretKind) -> AppResult<keyring::Entry> {
+        keyring::Entry::new(SERVICE, &account(credential_id, kind)).map_err(keychain_err)
+    }
+}
+
+fn keychain_err(e: keyring::Error) -> AppError {
+    AppError::Other(format!("Keychain error: {e}"))
+}
+
+impl SecretStore for KeychainStore {
+    fn set(&self, credential_id: i64, kind: SecretKind, value: &str) -> AppResult<()> {
+        Self::entry(credential_id, kind)?
+            .set_password(value)
+            .map_err(keychain_err)
+    }
+
+    fn get(&self, credential_id: i64, kind: SecretKind) -> AppResult<Option<String>> {
+        match Self::entry(credential_id, kind)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(keychain_err(e)),
+        }
+    }
+
+    fn delete(&self, credential_id: i64, kind: SecretKind) -> AppResult<()> {
+        match Self::entry(credential_id, kind)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(keychain_err(e)),
+        }
+    }
+}
+
+/// In-memory store for tests, so they never touch the real Keychain.
+#[cfg(test)]
+#[derive(Default)]
+pub struct MemoryStore(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+#[cfg(test)]
+impl SecretStore for MemoryStore {
+    fn set(&self, credential_id: i64, kind: SecretKind, value: &str) -> AppResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(account(credential_id, kind), value.to_string());
+        Ok(())
+    }
+
+    fn get(&self, credential_id: i64, kind: SecretKind) -> AppResult<Option<String>> {
+        Ok(self.0.lock().unwrap().get(&account(credential_id, kind)).cloned())
+    }
+
+    fn delete(&self, credential_id: i64, kind: SecretKind) -> AppResult<()> {
+        self.0.lock().unwrap().remove(&account(credential_id, kind));
+        Ok(())
+    }
+}

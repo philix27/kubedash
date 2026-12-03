@@ -1,0 +1,165 @@
+import { invoke } from "@tauri-apps/api/core";
+import { ask } from "@tauri-apps/plugin-dialog";
+
+import type { SshCredentialInput } from "./credentials";
+
+export interface ClusterInfo {
+  credentialId: number;
+  context: string | null;
+  server: string;
+  kubeconfigPath: string;
+  version: string;
+  defaultNamespace: string;
+}
+
+export interface HealthCheck {
+  name: string;
+  ok: boolean;
+  detail: string | null;
+}
+
+export interface NodeSummary {
+  name: string;
+  ready: boolean;
+  roles: string[];
+  kubeletVersion: string;
+  cpuAllocatable: number;
+  memoryAllocatable: number;
+  cpuUsage: number | null;
+  memoryUsage: number | null;
+  pods: number;
+}
+
+export interface PodCounts {
+  total: number;
+  running: number;
+  pending: number;
+  succeeded: number;
+  failed: number;
+  unknown: number;
+  unhealthy: number;
+}
+
+export interface NamespaceSummary {
+  name: string;
+  pods: number;
+  running: number;
+}
+
+export type HealthStatus = "healthy" | "degraded" | "unhealthy";
+
+export interface Overview {
+  status: HealthStatus;
+  checks: HealthCheck[];
+  nodes: NodeSummary[];
+  pods: PodCounts;
+  namespaces: NamespaceSummary[];
+  cpuUsage: number | null;
+  memoryUsage: number | null;
+  cpuAllocatable: number;
+  memoryAllocatable: number;
+  metricsError: string | null;
+}
+
+export type ResourceKind =
+  | "pods"
+  | "deployments"
+  | "statefulsets"
+  | "daemonsets"
+  | "replicasets"
+  | "jobs"
+  | "cronjobs"
+  | "services"
+  | "ingresses"
+  | "networkpolicies"
+  | "endpointslices";
+
+/** Error shape returned by every Rust command. */
+export interface AppError {
+  code: string;
+  message: string;
+  fingerprint?: string;
+}
+
+export function isAppError(err: unknown): err is AppError {
+  return typeof err === "object" && err !== null && "code" in err && "message" in err;
+}
+
+export const connectCluster = (credentialId: number, trustFingerprint?: string) =>
+  invoke<ClusterInfo>("connect_cluster", { credentialId, trustFingerprint });
+
+export const disconnectCluster = () => invoke<void>("disconnect_cluster");
+
+export const clusterOverview = () => invoke<Overview>("cluster_overview");
+
+/** Raw Kubernetes objects. `namespace` undefined = all namespaces. */
+export const listResources = <T>(kind: ResourceKind, namespace?: string) =>
+  invoke<T[]>("list_resources", { kind, namespace: namespace ?? null });
+
+export const listNamespaces = () =>
+  invoke<string[]>("list_resources", { kind: "namespaces", namespace: null });
+
+// --- formatting -------------------------------------------------------------
+
+export function formatCores(cores: number): string {
+  if (cores < 1) return `${Math.round(cores * 1000)}m`;
+  return `${cores.toFixed(cores < 10 ? 2 : 1)} cores`;
+}
+
+export function formatBytes(bytes: number): string {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(v < 10 && i > 0 ? 1 : 0)} ${units[i]}`;
+}
+
+export function formatPercent(fraction: number): string {
+  return `${Math.round(fraction * 100)}%`;
+}
+
+/** "3d", "5h", "12m", "40s" since an ISO timestamp, like kubectl's AGE. */
+export function age(timestamp?: string | null): string {
+  if (!timestamp) return "—";
+  const s = Math.max(0, (Date.now() - new Date(timestamp).getTime()) / 1000);
+  if (s < 60) return `${Math.floor(s)}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}
+
+export interface TestResult {
+  version: string | null;
+  context: string | null;
+  server: string | null;
+  kubeError: string | null;
+}
+
+export const testConnection = (
+  input: SshCredentialInput,
+  trustFingerprint?: string,
+) => invoke<TestResult>("test_connection", { input, trustFingerprint });
+
+/**
+ * Runs `attempt`. If the SSH host key is unknown, asks the user whether to
+ * trust it (showing its fingerprint) and retries with that fingerprint; the
+ * key is then added to ~/.ssh/known_hosts. Returns null if the user declines.
+ */
+export async function withHostKeyTrust<T>(
+  attempt: (trustFingerprint?: string) => Promise<T>,
+): Promise<T | null> {
+  try {
+    return await attempt();
+  } catch (err) {
+    if (!isAppError(err) || err.code !== "unknown_host_key" || !err.fingerprint) throw err;
+    const trusted = await ask(
+      `${err.message}\n\nOnly continue if this fingerprint matches the server. It will be added to ~/.ssh/known_hosts.`,
+      { title: "Unknown host key", kind: "warning", okLabel: "Trust and connect", cancelLabel: "Cancel" },
+    );
+    if (!trusted) return null;
+    return await attempt(err.fingerprint);
+  }
+}

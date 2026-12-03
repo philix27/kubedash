@@ -1,0 +1,82 @@
+use std::{fs, path::Path, sync::Mutex};
+
+use rusqlite::Connection;
+
+use crate::error::AppResult;
+
+/// Shared SQLite connection, stored in Tauri's managed state.
+pub struct Db(pub Mutex<Connection>);
+
+/// Ordered list of schema migrations. Each entry runs once; progress is tracked
+/// with SQLite's `PRAGMA user_version`. Only ever append to this list.
+const MIGRATIONS: &[&str] = &[
+    // v1: SSH credentials
+    r#"
+    CREATE TABLE ssh_credentials (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        name         TEXT    NOT NULL,
+        host         TEXT    NOT NULL,
+        port         INTEGER NOT NULL DEFAULT 22,
+        username     TEXT    NOT NULL,
+        auth_method  TEXT    NOT NULL CHECK (auth_method IN ('password', 'key')),
+        password     TEXT,
+        key_path     TEXT,
+        passphrase   TEXT,
+        created_at   TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at   TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_used_at TEXT
+    );
+    "#,
+    // v2: secrets move to the OS Keychain. Only presence flags stay here; the
+    // old password/passphrase columns are emptied at startup by
+    // `credentials::migrate_plaintext_secrets` and no longer written.
+    r#"
+    ALTER TABLE ssh_credentials ADD COLUMN has_password   INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE ssh_credentials ADD COLUMN has_passphrase INTEGER NOT NULL DEFAULT 0;
+    UPDATE ssh_credentials SET
+        has_password   = (password   IS NOT NULL AND password   != ''),
+        has_passphrase = (passphrase IS NOT NULL AND passphrase != '');
+    "#,
+];
+
+/// Opens (creating if needed) the database file at `path` and applies any
+/// pending migrations.
+pub fn open(path: &Path) -> AppResult<Connection> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+
+    let mut conn = Connection::open(path)?;
+    restrict_permissions(path)?;
+
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    // Overwrite deleted content with zeros instead of leaving it in free pages.
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &mut Connection) -> AppResult<()> {
+    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// The database holds secrets, so make it readable by the current user only.
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) -> AppResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path) -> AppResult<()> {
+    Ok(())
+}
