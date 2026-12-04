@@ -7,8 +7,9 @@ use base64::Engine;
 use chrono::{DateTime, TimeDelta, Utc};
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
+    autoscaling::v2::HorizontalPodAutoscaler,
     batch::v1::{CronJob, Job},
-    core::v1::{Namespace, Node, Pod, Service},
+    core::v1::{ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service},
     discovery::v1::EndpointSlice,
     networking::v1::{Ingress, NetworkPolicy},
 };
@@ -839,7 +840,71 @@ where
         .collect()
 }
 
-/// Lists one kind of resource as raw Kubernetes JSON objects. `namespace: None`
+/// `kubectl apply` keeps a full copy of the object here, values included.
+const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
+
+/// A ConfigMap or Secret for a list: its metadata and the name and size of
+/// each key, never the values. For Secrets that keeps them out of the
+/// webview; for both it keeps large payloads out of a table that only shows
+/// names and sizes.
+fn key_summary(
+    mut meta: kube::api::ObjectMeta,
+    type_: Option<String>,
+    immutable: Option<bool>,
+    keys: impl IntoIterator<Item = (String, usize)>,
+) -> Value {
+    meta.managed_fields = None;
+    if let Some(annotations) = meta.annotations.as_mut() {
+        annotations.remove(LAST_APPLIED);
+    }
+    let mut keys: Vec<(String, usize)> = keys.into_iter().collect();
+    keys.sort();
+    serde_json::json!({
+        "metadata": meta,
+        "type": type_,
+        "immutable": immutable.unwrap_or(false),
+        "keys": keys.into_iter().map(|(name, bytes)| serde_json::json!({ "name": name, "bytes": bytes })).collect::<Vec<_>>(),
+    })
+}
+
+fn namespaced_api<K>(client: Client, namespace: Option<&str>) -> Api<K>
+where
+    K: Resource<Scope = k8s_openapi::NamespaceResourceScope>,
+    <K as Resource>::DynamicType: Default,
+{
+    match namespace {
+        Some(ns) => Api::namespaced(client, ns),
+        None => Api::all(client),
+    }
+}
+
+async fn list_config_maps(client: Client, namespace: Option<&str>) -> AppResult<Vec<Value>> {
+    let list = namespaced_api::<ConfigMap>(client, namespace).list(&ListParams::default()).await?;
+    Ok(list
+        .items
+        .into_iter()
+        .map(|c| {
+            let text = c.data.unwrap_or_default().into_iter().map(|(k, v)| (k, v.len()));
+            let binary = c.binary_data.unwrap_or_default().into_iter().map(|(k, v)| (k, v.0.len()));
+            key_summary(c.metadata, None, c.immutable, text.chain(binary))
+        })
+        .collect())
+}
+
+async fn list_secrets(client: Client, namespace: Option<&str>) -> AppResult<Vec<Value>> {
+    let list = namespaced_api::<Secret>(client, namespace).list(&ListParams::default()).await?;
+    Ok(list
+        .items
+        .into_iter()
+        .map(|s| {
+            let keys = s.data.unwrap_or_default().into_iter().map(|(k, v)| (k, v.0.len()));
+            key_summary(s.metadata, s.type_, s.immutable, keys)
+        })
+        .collect())
+}
+
+/// Lists one kind of resource as raw Kubernetes JSON objects (ConfigMaps and
+/// Secrets as key summaries without values). `namespace: None`
 /// means all namespaces.
 #[tauri::command]
 pub async fn list_resources(
@@ -861,6 +926,21 @@ pub async fn list_resources(
         "ingresses" => list_namespaced::<Ingress>(client, ns).await,
         "networkpolicies" => list_namespaced::<NetworkPolicy>(client, ns).await,
         "endpointslices" => list_namespaced::<EndpointSlice>(client, ns).await,
+        "configmaps" => list_config_maps(client, ns).await,
+        "secrets" => list_secrets(client, ns).await,
+        "horizontalpodautoscalers" => list_namespaced::<HorizontalPodAutoscaler>(client, ns).await,
+        "persistentvolumeclaims" => list_namespaced::<PersistentVolumeClaim>(client, ns).await,
+        // Cluster-scoped: the namespace does not apply.
+        "persistentvolumes" => {
+            let list = Api::<PersistentVolume>::all(client).list(&ListParams::default()).await?;
+            list.items
+                .into_iter()
+                .map(|mut item| {
+                    item.meta_mut().managed_fields = None;
+                    serde_json::to_value(item).map_err(|e| AppError::Other(e.to_string()))
+                })
+                .collect()
+        }
         "namespaces" => {
             let list = Api::<Namespace>::all(client).list(&ListParams::default()).await?;
             Ok(list.items.into_iter().map(|n| Value::String(n.name_any())).collect())
@@ -872,6 +952,27 @@ pub async fn list_resources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_summaries_carry_no_values() {
+        let secret: Secret = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "db",
+                "annotations": { LAST_APPLIED: "{\"data\":{\"password\":\"aHVudGVyMg==\"}}", "team": "payments" },
+            },
+            "type": "Opaque",
+            "data": { "password": "aHVudGVyMg==", "user": "YWRtaW4=" },
+        }))
+        .unwrap();
+        let keys = secret.data.clone().unwrap().into_iter().map(|(k, v)| (k, v.0.len()));
+        let summary = key_summary(secret.metadata, secret.type_, secret.immutable, keys);
+        let text = summary.to_string();
+        assert!(!text.contains("aHVudGVyMg") && !text.contains("hunter2"), "{text}");
+        assert_eq!(summary["keys"], serde_json::json!([{ "name": "password", "bytes": 7 }, { "name": "user", "bytes": 5 }]));
+        assert_eq!(summary["metadata"]["annotations"], serde_json::json!({ "team": "payments" }));
+        assert_eq!(summary["type"], "Opaque");
+        assert_eq!(summary["immutable"], false);
+    }
 
     #[test]
     fn parses_quantities() {

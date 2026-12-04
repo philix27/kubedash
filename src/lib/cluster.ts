@@ -72,7 +72,24 @@ export type ResourceKind =
   | "services"
   | "ingresses"
   | "networkpolicies"
-  | "endpointslices";
+  | "endpointslices"
+  | "configmaps"
+  | "secrets"
+  | "horizontalpodautoscalers"
+  | "persistentvolumes"
+  | "persistentvolumeclaims";
+
+/**
+ * A ConfigMap or Secret as listed: metadata plus the name and size of each
+ * key. Values are never sent to the list.
+ */
+export interface KeySummary {
+  metadata?: import("kubernetes-types/meta/v1").ObjectMeta;
+  /** Secrets only, e.g. "Opaque" or "kubernetes.io/tls". */
+  type: string | null;
+  immutable: boolean;
+  keys: { name: string; bytes: number }[];
+}
 
 /** Error shape returned by every Rust command. */
 export interface AppError {

@@ -1,13 +1,14 @@
 import type { ReactNode } from "react";
 import type { DaemonSet, Deployment, ReplicaSet, StatefulSet } from "kubernetes-types/apps/v1";
+import type { HorizontalPodAutoscaler, MetricSpec, MetricStatus } from "kubernetes-types/autoscaling/v2";
 import type { CronJob, Job } from "kubernetes-types/batch/v1";
-import type { Pod, Service } from "kubernetes-types/core/v1";
+import type { PersistentVolume, PersistentVolumeClaim, Pod, Service } from "kubernetes-types/core/v1";
 import type { EndpointSlice } from "kubernetes-types/discovery/v1";
 import type { Ingress, NetworkPolicy } from "kubernetes-types/networking/v1";
 import type { LabelSelector, ObjectMeta } from "kubernetes-types/meta/v1";
 
 import { StatusLabel, type Tone } from "@/components/status";
-import { age, type ResourceKind } from "@/lib/cluster";
+import { age, formatBytes, type KeySummary, type ResourceKind } from "@/lib/cluster";
 
 export interface Column<T> {
   header: string;
@@ -22,6 +23,8 @@ export interface ResourceDef<T extends { metadata?: ObjectMeta }> {
   title: string;
   description: string;
   columns: Column<T>[];
+  /** Not in any namespace (e.g. PersistentVolumes): the namespace filter does not apply. */
+  clusterScoped?: boolean;
 }
 
 // --- shared helpers ---------------------------------------------------------
@@ -368,6 +371,229 @@ const endpointslices: ResourceDef<EndpointSlice> = {
   ],
 };
 
+// --- configuration ----------------------------------------------------------
+
+const totalBytes = (i: KeySummary) => i.keys.reduce((n, k) => n + k.bytes, 0);
+
+/** Keys and Size, shared by ConfigMaps and Secrets (names only, no values). */
+function keyColumns(): Column<KeySummary>[] {
+  return [
+    {
+      header: "Keys",
+      cell: (i) =>
+        i.keys.length === 0 ? (
+          <span className="text-muted-foreground">none</span>
+        ) : (
+          <div className="flex max-w-xl items-baseline gap-2">
+            <span className="shrink-0 tabular-nums">{i.keys.length}</span>
+            <span className={`${mono} truncate text-muted-foreground`} title={i.keys.map((k) => k.name).join("\n")}>
+              {i.keys.map((k) => k.name).join(", ")}
+            </span>
+          </div>
+        ),
+      sortValue: (i) => -i.keys.length,
+    },
+    {
+      header: "Size",
+      cell: (i) => formatBytes(totalBytes(i)),
+      sortValue: (i) => -totalBytes(i),
+      className: "w-24",
+    },
+  ];
+}
+
+const immutableColumn: Column<KeySummary> = {
+  header: "Immutable",
+  cell: (i) => (i.immutable ? "yes" : <span className="text-muted-foreground">no</span>),
+  className: "w-24",
+};
+
+const configmaps: ResourceDef<KeySummary> = {
+  kind: "configmaps",
+  title: "ConfigMaps",
+  description: "Non-secret configuration that pods read as environment variables or files.",
+  columns: [...keyColumns(), immutableColumn, ageColumn()],
+};
+
+const secrets: ResourceDef<KeySummary> = {
+  kind: "secrets",
+  title: "Secrets",
+  description: "Sensitive configuration. Only key names and sizes are shown here, never values.",
+  columns: [
+    {
+      header: "Type",
+      cell: (s) => <span className={mono}>{s.type ?? "Opaque"}</span>,
+      sortValue: (s) => s.type ?? "",
+    },
+    ...keyColumns(),
+    immutableColumn,
+    ageColumn(),
+  ],
+};
+
+/** "cpu 45% / 80%": the current value of one HPA metric against its target. */
+function hpaMetric(spec: MetricSpec, current?: MetricStatus): string {
+  const source = spec.resource ?? spec.containerResource ?? spec.pods ?? spec.object ?? spec.external;
+  const seen = current?.resource ?? current?.containerResource ?? current?.pods ?? current?.object ?? current?.external;
+  const name =
+    spec.resource?.name ??
+    spec.containerResource?.name ??
+    spec.pods?.metric.name ??
+    spec.object?.metric.name ??
+    spec.external?.metric.name ??
+    spec.type;
+  const t = source?.target;
+  const c = seen?.current;
+  if (t?.averageUtilization != null) {
+    return `${name} ${c?.averageUtilization != null ? `${c.averageUtilization}%` : "?"} / ${t.averageUtilization}%`;
+  }
+  if (t?.averageValue != null) return `${name} ${c?.averageValue ?? "?"} / ${t.averageValue}`;
+  if (t?.value != null) return `${name} ${c?.value ?? "?"} / ${t.value}`;
+  return name;
+}
+
+/** The status entry that reports on the same metric as a spec entry. */
+function currentMetric(h: HorizontalPodAutoscaler, spec: MetricSpec, index: number): MetricStatus | undefined {
+  const all = h.status?.currentMetrics ?? [];
+  const nameOf = (m: MetricSpec | MetricStatus) =>
+    m.resource?.name ?? m.containerResource?.name ?? m.pods?.metric.name ?? m.object?.metric.name ?? m.external?.metric.name;
+  return all.find((m) => m.type === spec.type && nameOf(m) === nameOf(spec)) ?? (all[index]?.type === spec.type ? all[index] : undefined);
+}
+
+function hpaStatus(h: HorizontalPodAutoscaler): { label: string; tone: Tone } {
+  const cond = (type: string) => h.status?.conditions?.find((c) => c.type === type);
+  const able = cond("AbleToScale");
+  const active = cond("ScalingActive");
+  const limited = cond("ScalingLimited");
+  if (able?.status === "False") return { label: able.reason ?? "Can't scale", tone: "critical" };
+  if (active?.status === "False") {
+    // Scaled to zero on purpose is not a fault.
+    return active.reason === "ScalingDisabled"
+      ? { label: "Disabled", tone: "neutral" }
+      : { label: active.reason ?? "Inactive", tone: "critical" };
+  }
+  if (limited?.status === "True") {
+    const max = h.spec?.maxReplicas;
+    const atMax = max != null && (h.status?.desiredReplicas ?? 0) >= max;
+    return { label: atMax ? "At max replicas" : "At min replicas", tone: atMax ? "warning" : "neutral" };
+  }
+  return { label: "Active", tone: "good" };
+}
+
+const horizontalpodautoscalers: ResourceDef<HorizontalPodAutoscaler> = {
+  kind: "horizontalpodautoscalers",
+  title: "Autoscalers",
+  description: "Horizontal Pod Autoscalers: replica counts adjusted to match a metric target.",
+  columns: [
+    { header: "Status", cell: (h) => <StatusLabel {...hpaStatus(h)} />, sortValue: (h) => hpaStatus(h).label },
+    {
+      header: "Target",
+      cell: (h) => list([h.spec?.scaleTargetRef ? `${h.spec.scaleTargetRef.kind}/${h.spec.scaleTargetRef.name}` : undefined]),
+      sortValue: (h) => h.spec?.scaleTargetRef?.name ?? "",
+    },
+    {
+      header: "Replicas",
+      cell: (h) => `${h.status?.currentReplicas ?? 0} (${h.spec?.minReplicas ?? 1}–${h.spec?.maxReplicas ?? "?"})`,
+      sortValue: (h) => -(h.status?.currentReplicas ?? 0),
+    },
+    {
+      header: "Metrics (current / target)",
+      cell: (h) => {
+        const metrics = (h.spec?.metrics ?? []).map((m, i) => hpaMetric(m, currentMetric(h, m, i)));
+        return (
+          <div className={`${mono} space-y-0.5`}>
+            {metrics.length ? metrics.map((m, i) => <div key={i}>{m}</div>) : <span className="text-muted-foreground">none</span>}
+          </div>
+        );
+      },
+    },
+    {
+      header: "Last scaled",
+      cell: (h) => (h.status?.lastScaleTime ? `${age(h.status.lastScaleTime)} ago` : "never"),
+    },
+    ageColumn(),
+  ],
+};
+
+// --- storage ----------------------------------------------------------------
+
+const ACCESS_MODE: Record<string, string> = {
+  ReadWriteOnce: "RWO",
+  ReadOnlyMany: "ROX",
+  ReadWriteMany: "RWX",
+  ReadWriteOncePod: "RWOP",
+};
+
+function accessModes(modes?: string[]): ReactNode {
+  if (!modes?.length) return <span className="text-muted-foreground">—</span>;
+  return <span title={modes.join(", ")}>{modes.map((m) => ACCESS_MODE[m] ?? m).join(", ")}</span>;
+}
+
+function volumeStatus(v: PersistentVolume): { label: string; tone: Tone } {
+  const phase = v.status?.phase ?? "Unknown";
+  if (v.metadata?.deletionTimestamp) return { label: "Terminating", tone: "warning" };
+  const tone: Tone =
+    phase === "Bound" ? "good" : phase === "Available" ? "neutral" : phase === "Released" ? "warning" : phase === "Failed" ? "critical" : "serious";
+  return { label: phase, tone };
+}
+
+function claimStatus(c: PersistentVolumeClaim): { label: string; tone: Tone } {
+  const phase = c.status?.phase ?? "Unknown";
+  if (c.metadata?.deletionTimestamp) return { label: "Terminating", tone: "warning" };
+  const tone: Tone = phase === "Bound" ? "good" : phase === "Pending" ? "warning" : phase === "Lost" ? "critical" : "serious";
+  return { label: phase, tone };
+}
+
+const persistentvolumes: ResourceDef<PersistentVolume> = {
+  kind: "persistentvolumes",
+  title: "Volumes",
+  description: "Persistent Volumes: storage provisioned for the cluster. They belong to no namespace.",
+  clusterScoped: true,
+  columns: [
+    { header: "Status", cell: (v) => <StatusLabel {...volumeStatus(v)} />, sortValue: (v) => volumeStatus(v).label },
+    { header: "Capacity", cell: (v) => v.spec?.capacity?.storage ?? "—" },
+    { header: "Access", cell: (v) => accessModes(v.spec?.accessModes) },
+    { header: "Reclaim", cell: (v) => v.spec?.persistentVolumeReclaimPolicy ?? "—" },
+    {
+      header: "Storage class",
+      cell: (v) => list([v.spec?.storageClassName]),
+      sortValue: (v) => v.spec?.storageClassName ?? "",
+    },
+    {
+      header: "Claim",
+      cell: (v) => list([v.spec?.claimRef ? `${v.spec.claimRef.namespace}/${v.spec.claimRef.name}` : undefined], "unclaimed"),
+      sortValue: (v) => (v.spec?.claimRef ? `${v.spec.claimRef.namespace}/${v.spec.claimRef.name}` : ""),
+    },
+    ageColumn(),
+  ],
+};
+
+const persistentvolumeclaims: ResourceDef<PersistentVolumeClaim> = {
+  kind: "persistentvolumeclaims",
+  title: "Claims",
+  description: "Persistent Volume Claims: storage requested by workloads.",
+  columns: [
+    { header: "Status", cell: (c) => <StatusLabel {...claimStatus(c)} />, sortValue: (c) => claimStatus(c).label },
+    { header: "Volume", cell: (c) => list([c.spec?.volumeName], "not bound"), sortValue: (c) => c.spec?.volumeName ?? "" },
+    {
+      header: "Capacity",
+      cell: (c) => {
+        const requested = c.spec?.resources?.requests?.storage;
+        const actual = c.status?.capacity?.storage;
+        if (!actual) return requested ? <span title="Requested; not bound yet">{requested} requested</span> : "—";
+        return actual;
+      },
+    },
+    { header: "Access", cell: (c) => accessModes(c.status?.accessModes ?? c.spec?.accessModes) },
+    {
+      header: "Storage class",
+      cell: (c) => list([c.spec?.storageClassName]),
+      sortValue: (c) => c.spec?.storageClassName ?? "",
+    },
+    ageColumn(),
+  ],
+};
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export const RESOURCE_DEFS: Record<ResourceKind, ResourceDef<any>> = {
   pods,
@@ -381,4 +607,9 @@ export const RESOURCE_DEFS: Record<ResourceKind, ResourceDef<any>> = {
   ingresses,
   networkpolicies,
   endpointslices,
+  configmaps,
+  secrets,
+  horizontalpodautoscalers,
+  persistentvolumes,
+  persistentvolumeclaims,
 };

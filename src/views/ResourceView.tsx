@@ -46,12 +46,14 @@ export function ResourceView({
   rowActions?: (item: Obj) => ReactNode;
 }) {
   const def = RESOURCE_DEFS[kind];
+  // Cluster-wide kinds ignore the selected namespace.
+  if (def.clusterScoped) namespace = undefined;
   const { data, error } = usePolling(() => listResources<Obj>(kind, namespace), [kind, namespace]);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<{ col: number; desc: boolean }>({ col: 0, desc: false });
 
   const columns: Column<Obj>[] = useMemo(
-    () => [nameColumn, ...(namespace ? [] : [namespaceColumn]), ...def.columns],
+    () => [nameColumn, ...(namespace || def.clusterScoped ? [] : [namespaceColumn]), ...def.columns],
     [def, namespace],
   );
 

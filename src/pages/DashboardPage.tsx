@@ -11,7 +11,11 @@ import {
   Copy,
   Database,
   EllipsisVertical,
+  FileBox,
+  FileSliders,
   Globe,
+  HardDrive,
+  KeyRound,
   LayoutDashboard,
   Layers,
   ListChecks,
@@ -20,6 +24,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Scaling,
   Server,
   Shield,
   Share2,
@@ -97,6 +102,21 @@ const NAV: { section: string | null; items: NavItem[] }[] = [
       { id: "networkpolicies", label: "Network policies", icon: Shield },
       { id: "endpointslices", label: "Endpoints", icon: Split },
       { id: "portmappings", label: "Port mappings", icon: ArrowLeftRight },
+    ],
+  },
+  {
+    section: "Configuration",
+    items: [
+      { id: "configmaps", label: "Config", icon: FileSliders },
+      { id: "secrets", label: "Secrets", icon: KeyRound },
+      { id: "horizontalpodautoscalers", label: "Autoscalers", icon: Scaling },
+    ],
+  },
+  {
+    section: "Storage",
+    items: [
+      { id: "persistentvolumes", label: "Volumes", icon: HardDrive },
+      { id: "persistentvolumeclaims", label: "Claims", icon: FileBox },
     ],
   },
 ];
