@@ -73,7 +73,7 @@ export function TabBar({
                 if (e.key === "Delete" || e.key === "Backspace") onClose(tab.id);
               }}
               className={cn(
-                "group/tab relative -mb-px flex h-8 w-44 min-w-24 shrink cursor-default items-center gap-2 rounded-t-md border border-b-0 pr-1 pl-3 text-xs transition-colors select-none",
+                "group/tab relative -mb-px flex h-10 w-44 min-w-24 shrink cursor-default items-center gap-x-2 border-x border-b-0 pr-1 pl-3 text-xs transition-colors select-none",
                 active
                   ? "border-border bg-background text-foreground after:absolute after:inset-x-0 after:-bottom-px after:h-px after:bg-background"
                   : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",

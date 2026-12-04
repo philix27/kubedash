@@ -17,20 +17,21 @@ import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardFooter,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Separator } from "@/components/ui/separator";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import {
+  age,
   type ClusterInfo,
   connectCluster,
   testConnection,
@@ -94,6 +95,7 @@ export function LoginPage({ onConnect }: LoginPageProps) {
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
   /** Credential currently being connected to (SSH + API server). */
   const [connectingId, setConnectingId] = useState<number | null>(null);
 
@@ -217,6 +219,7 @@ export function LoginPage({ onConnect }: LoginPageProps) {
     try {
       const saved = await saveSshCredential(input);
       toast.success(form.id ? "Connection updated" : "Connection saved");
+      setSheetOpen(false);
       setForm(EMPTY_FORM);
       await refresh();
       await connect(saved);
@@ -247,106 +250,77 @@ export function LoginPage({ onConnect }: LoginPageProps) {
     }
   }
 
-  return (
-    <main className="flex h-screen bg-background text-foreground">
-      {/* Saved connections */}
-      <aside className="flex w-80 shrink-0 flex-col border-r bg-muted/20">
-        <div className="flex items-center justify-between p-4">
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight">kubedaash</h1>
-            <p className="text-xs text-muted-foreground">Saved connections</p>
-          </div>
-          <Button
-            variant="ghost"
-            size="icon"
-            title="New connection"
-            onClick={() => setForm(EMPTY_FORM)}
-          >
-            <Plus />
-          </Button>
-        </div>
-        <Separator />
-        <div className="flex-1 space-y-1 overflow-y-auto p-2">
-          {loading ? (
-            <div className="flex justify-center p-6 text-muted-foreground">
-              <Loader2 className="size-4 animate-spin" />
-            </div>
-          ) : credentials.length === 0 ? (
-            <p className="p-4 text-sm text-muted-foreground">
-              No saved connections yet. Add one to get started.
-            </p>
-          ) : (
-            credentials.map((c) => (
-              <div
-                key={c.id}
-                className={cn(
-                  "group flex items-center gap-3 rounded-lg p-3 transition-colors hover:bg-muted",
-                  form.id === c.id && "bg-muted",
-                )}
-              >
-                {connectingId === c.id ? (
-                  <Loader2 className="size-4 shrink-0 animate-spin text-muted-foreground" />
-                ) : (
-                  <Server className="size-4 shrink-0 text-muted-foreground" />
-                )}
-                <button
-                  type="button"
-                  className="min-w-0 flex-1 text-left"
-                  onClick={() => connect(c)}
-                  disabled={connectingId !== null}
-                  title={`Connect to ${c.name}`}
-                >
-                  <div className="truncate text-sm font-medium">{c.name}</div>
-                  <div className="truncate text-xs text-muted-foreground">
-                    {c.username}@{c.host}:{c.port}
-                  </div>
-                </button>
-                <div className="flex opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    title="Edit"
-                    onClick={() => setForm(toForm(c))}
-                  >
-                    <Pencil />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    title="Delete"
-                    onClick={() => handleDelete(c)}
-                  >
-                    <Trash2 />
-                  </Button>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-      </aside>
+  function openNew() {
+    setForm(EMPTY_FORM);
+    setSheetOpen(true);
+  }
 
-      {/* Connection form */}
-      <section className="flex flex-1 flex-col items-center justify-center-safe gap-4 overflow-y-auto p-8">
+  function openEdit(c: SshCredential) {
+    setForm(toForm(c));
+    setSheetOpen(true);
+  }
+
+  return (
+    <main className="h-screen overflow-y-auto bg-background text-foreground">
+      <div className="mx-auto w-full max-w-5xl px-8 py-10">
+        <header className="mb-8 flex items-end justify-between gap-4">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">kubedash</h1>
+            <p className="text-sm text-muted-foreground">Choose a connection to open its cluster.</p>
+          </div>
+          <Badge variant="outline" className="text-muted-foreground">
+            Secrets stored in macOS Keychain
+          </Badge>
+        </header>
+
         {!isTauri() && (
-          <p className="w-full max-w-lg rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-            You're viewing this in a browser. Saving credentials and the file
-            picker only work in the desktop app — run{" "}
+          <p className="mb-6 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+            You're viewing this in a browser. Saving credentials and the file picker only work in the desktop app — run{" "}
             <code className="font-mono">npm run tauri dev</code>.
           </p>
         )}
-        <Card className="w-full max-w-lg">
-          <form onSubmit={handleSubmit} className="contents">
-            <CardHeader>
-              <CardTitle>
-                {editing ? `Edit ${editing.name}` : "New SSH connection"}
-              </CardTitle>
-              <CardDescription>
-                SSH credentials used to reach the machine running your
-                cluster's API server.
-              </CardDescription>
-            </CardHeader>
 
-            <CardContent className="space-y-5">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-4">
+          {loading
+            ? Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-36 rounded-xl" />)
+            : credentials.map((c) => (
+                <ConnectionCard
+                  key={c.id}
+                  credential={c}
+                  connecting={connectingId === c.id}
+                  disabled={connectingId !== null}
+                  onConnect={() => connect(c)}
+                  onEdit={() => openEdit(c)}
+                  onDelete={() => handleDelete(c)}
+                />
+              ))}
+
+          {!loading && (
+            <button
+              type="button"
+              onClick={openNew}
+              className="flex h-36 flex-col items-center justify-center gap-2 rounded-xl border border-dashed text-sm text-muted-foreground transition-colors hover:border-foreground/30 hover:bg-muted/40 hover:text-foreground"
+            >
+              <span className="flex size-9 items-center justify-center rounded-full border bg-background">
+                <Plus className="size-4" />
+              </span>
+              New connection
+            </button>
+          )}
+        </div>
+      </div>
+
+      <Sheet open={sheetOpen} onOpenChange={(o) => !saving && setSheetOpen(o)}>
+        <SheetContent side="right" className="w-full gap-0 sm:max-w-md">
+          <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+            <SheetHeader className="border-b p-5">
+              <SheetTitle>{editing ? `Edit ${editing.name}` : "New SSH connection"}</SheetTitle>
+              <SheetDescription>
+                SSH credentials used to reach the machine running your cluster's API server.
+              </SheetDescription>
+            </SheetHeader>
+
+            <div className="flex-1 space-y-5 overflow-y-auto p-5">
               <div className="space-y-2">
                 <Label htmlFor="name">Connection name</Label>
                 <Input
@@ -479,40 +453,91 @@ export function LoginPage({ onConnect }: LoginPageProps) {
                   </TabsContent>
                 </Tabs>
               </div>
-            </CardContent>
+            </div>
 
-            <CardFooter className="flex-wrap justify-between gap-2">
-              <Badge variant="outline" className="text-muted-foreground">
-                Secrets stored in macOS Keychain
-              </Badge>
-              <div className="flex gap-2">
-                {form.id !== undefined && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    onClick={() => setForm(EMPTY_FORM)}
-                  >
-                    Cancel
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={handleTest}
-                  disabled={testing || saving || connectingId !== null}
-                >
-                  {testing ? <Loader2 className="animate-spin" /> : <PlugZap />}
-                  Test connection
-                </Button>
-                <Button type="submit" disabled={saving || testing || connectingId !== null}>
-                  {(saving || connectingId !== null) && <Loader2 className="animate-spin" />}
-                  Save & connect
-                </Button>
-              </div>
-            </CardFooter>
+            <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleTest}
+                disabled={testing || saving || connectingId !== null}
+              >
+                {testing ? <Loader2 className="animate-spin" /> : <PlugZap />}
+                Test connection
+              </Button>
+              <Button type="submit" disabled={saving || testing || connectingId !== null}>
+                {(saving || connectingId !== null) && <Loader2 className="animate-spin" />}
+                Save &amp; connect
+              </Button>
+            </SheetFooter>
           </form>
-        </Card>
-      </section>
+        </SheetContent>
+      </Sheet>
     </main>
+  );
+}
+
+function lastUsed(at: string | null): string {
+  if (!at) return "Never used";
+  // SQLite CURRENT_TIMESTAMP is UTC without a zone: "YYYY-MM-DD HH:MM:SS".
+  return `Used ${age(at.replace(" ", "T") + "Z")} ago`;
+}
+
+function ConnectionCard({
+  credential: c,
+  connecting,
+  disabled,
+  onConnect,
+  onEdit,
+  onDelete,
+}: {
+  credential: SshCredential;
+  connecting: boolean;
+  disabled: boolean;
+  onConnect: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <div className="group relative">
+      <button
+        type="button"
+        onClick={onConnect}
+        disabled={disabled}
+        title={`Connect to ${c.name}`}
+        className={cn(
+          "flex h-36 w-full flex-col rounded-xl border bg-card p-4 text-left shadow-xs transition-colors hover:border-foreground/30 hover:bg-muted/40 disabled:cursor-default",
+          connecting && "border-[#338ced]/60",
+          disabled && !connecting && "opacity-60",
+        )}
+      >
+        <span className="flex size-9 items-center justify-center rounded-lg border bg-muted/40">
+          {connecting ? (
+            <Loader2 className="size-4 animate-spin text-[#338ced]" />
+          ) : (
+            <Server className="size-4 text-muted-foreground" />
+          )}
+        </span>
+        <span className="mt-3 w-full truncate pr-14 font-medium">{c.name}</span>
+        <span className="w-full truncate font-mono text-xs text-muted-foreground">
+          {c.username}@{c.host}:{c.port}
+        </span>
+        <span className="mt-auto flex w-full items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span className="flex items-center gap-1">
+            {c.authMethod === "key" ? <FileKey2 className="size-3" /> : <KeyRound className="size-3" />}
+            {c.authMethod === "key" ? "Private key" : "Password"}
+          </span>
+          <span>{connecting ? "Connecting…" : lastUsed(c.lastUsedAt)}</span>
+        </span>
+      </button>
+      <div className="absolute top-3 right-3 flex opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+        <Button variant="ghost" size="icon-sm" title="Edit" aria-label={`Edit ${c.name}`} onClick={onEdit}>
+          <Pencil />
+        </Button>
+        <Button variant="ghost" size="icon-sm" title="Delete" aria-label={`Delete ${c.name}`} onClick={onDelete}>
+          <Trash2 />
+        </Button>
+      </div>
+    </div>
   );
 }

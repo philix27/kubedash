@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { parseLine, type LogLevel, type ParsedLine } from "@/lib/log-parse";
+import { useTabActive } from "@/hooks/use-tab-active";
 import { cn } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
@@ -232,14 +233,15 @@ export function LogViewer({ lines, toolbar, status, emptyText = "No log output."
   }, [visible.length, stick, wrap, structured, fullscreen, virtualizer]);
 
   // Esc leaves fullscreen.
+  const tabActive = useTabActive();
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!fullscreen || !tabActive) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !(e.target instanceof HTMLInputElement)) setFullscreen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [fullscreen]);
+  }, [fullscreen, tabActive]);
 
   function onScroll() {
     const el = scroller.current;

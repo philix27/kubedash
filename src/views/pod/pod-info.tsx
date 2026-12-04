@@ -13,6 +13,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { usePolling } from "@/hooks/use-polling";
+import { useTabActive } from "@/hooks/use-tab-active";
 import { age } from "@/lib/cluster";
 import { podEvents, type PodRef } from "@/lib/pods";
 import { ErrorCard } from "@/views/OverviewView";
@@ -284,7 +285,9 @@ export function ManifestTab({ pod }: { pod: Pod }) {
   }, [active, query]);
 
   // ⌘F / Ctrl+F opens the search while this tab is shown.
+  const tabActive = useTabActive();
   useEffect(() => {
+    if (!tabActive) return;
     function onKey(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -293,7 +296,7 @@ export function ManifestTab({ pod }: { pod: Pod }) {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [tabActive]);
 
   function openSearch() {
     setSearchOpen(true);

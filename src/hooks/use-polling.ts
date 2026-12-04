@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useTabActive } from "@/hooks/use-tab-active";
 import { errorMessage } from "@/lib/credentials";
 
 export const REFRESH_MS = 10_000;
@@ -16,6 +17,8 @@ interface PollingState<T> {
 /**
  * Calls `fetcher` now, whenever `deps` change, and every `intervalMs`.
  * Keeps the last good data visible while a refresh is in flight or fails.
+ * Pauses while its tab is in the background, and refreshes on return if the
+ * data is older than one interval.
  */
 export function usePolling<T>(
   fetcher: () => Promise<T>,
@@ -30,9 +33,14 @@ export function usePolling<T>(
   fetcherRef.current = fetcher;
   // Ignore responses from requests superseded by a newer one.
   const requestId = useRef(0);
+  const lastRun = useRef(0);
+  const active = useTabActive();
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
   const run = useCallback(async () => {
     const id = ++requestId.current;
+    lastRun.current = Date.now();
     setLoading(true);
     try {
       const result = await fetcherRef.current();
@@ -51,10 +59,15 @@ export function usePolling<T>(
   useEffect(() => {
     setData(undefined);
     run();
-    const timer = window.setInterval(run, intervalMs);
+    const timer = window.setInterval(() => activeRef.current && run(), intervalMs);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, intervalMs, run]);
+
+  // Back in view: catch up if a refresh was skipped.
+  useEffect(() => {
+    if (active && Date.now() - lastRun.current >= intervalMs) run();
+  }, [active, intervalMs, run]);
 
   return { data, error, loading, updatedAt, refresh: run };
 }

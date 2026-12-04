@@ -41,6 +41,7 @@ import {
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePolling } from "@/hooks/use-polling";
+import { TabActiveContext } from "@/hooks/use-tab-active";
 import { listNamespaces, type ClusterInfo, type ResourceKind } from "@/lib/cluster";
 import { errorMessage, setLastNamespace, type SshCredential } from "@/lib/credentials";
 import {
@@ -97,7 +98,7 @@ const NAV: { section: string | null; items: NavItem[] }[] = [
 const NAV_ITEMS = NAV.flatMap((g) => g.items);
 
 const ALL = "__all__";
-const SIDEBAR_KEY = "kubedaash.sidebarCollapsed";
+const SIDEBAR_KEY = "kubedash.sidebarCollapsed";
 
 // ---------------------------------------------------------------------------
 // Tabs
@@ -279,10 +280,80 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
   const content = active.content;
   const activeView = content.kind === "view" ? content.view : null;
   const activeDb = content.kind === "database" ? databases.find((d) => d.id === content.connectionId) : undefined;
-  const showNamespace = content.kind === "view" && content.view !== "overview" && !content.pod;
 
-  function setPod(pod: PodRef | undefined) {
-    navigate({ kind: "view", view: "pods", pod });
+  /** Updates one tab's content in place. */
+  function setTabContent(id: string, next: TabContent) {
+    setTabs((ts) => ts.map((t) => (t.id === id ? { ...t, content: next } : t)));
+  }
+
+  function renderTab(tab: Tab, isActive: boolean) {
+    const c = tab.content;
+    if (c.kind === "database") {
+      const db = databases.find((d) => d.id === c.connectionId);
+      return db ? (
+        <DatabaseView key={`${db.id}:${revisions[db.id] ?? 0}`} connection={db} />
+      ) : (
+        <p className="p-6 text-sm text-muted-foreground">This database connection no longer exists.</p>
+      );
+    }
+
+    const setPod = (pod: PodRef | undefined) => setTabContent(tab.id, { kind: "view", view: c.view, pod });
+    const label = NAV_ITEMS.find((i) => i.id === c.view)?.label;
+    return (
+      <>
+        {/* The list stays mounted under an open pod, so "back" returns to the
+            same scroll position, filter and sort. */}
+        <div
+          inert={!!c.pod}
+          className={cn("flex min-h-0 flex-1 flex-col", c.pod && "invisible absolute inset-0")}
+        >
+          <TabActiveContext.Provider value={isActive && !c.pod}>
+          <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b px-6">
+            <h1 className="text-lg font-semibold">{label}</h1>
+            {c.view !== "overview" && (
+              <Select value={namespace} onValueChange={(v) => selectNamespace((v as string) ?? ALL)}>
+                <SelectTrigger className="w-56">
+                  <SelectValue>{(v: string) => (v === ALL ? "All namespaces" : v)}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL}>All namespaces</SelectItem>
+                  {(namespaces.data ?? []).map((n) => (
+                    <SelectItem key={n} value={n}>
+                      {n}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+          </header>
+          <div key={c.view} className="flex-1 overflow-y-auto p-6">
+            {c.view === "overview" ? (
+              <OverviewView />
+            ) : c.view === "portmappings" ? (
+              <PortMappingsView namespace={ns} />
+            ) : (
+              <ResourceView
+                kind={c.view}
+                namespace={ns}
+                onSelect={
+                  c.view === "pods"
+                    ? (p) =>
+                        p.metadata?.name && setPod({ namespace: p.metadata.namespace ?? "default", name: p.metadata.name })
+                    : undefined
+                }
+                rowActions={c.view === "pods" ? (p) => <PodActions pod={p as Pod} variant="menu" /> : undefined}
+              />
+            )}
+          </div>
+          </TabActiveContext.Provider>
+        </div>
+        {c.pod && (
+          <div className="flex-1 overflow-y-auto p-6">
+            <PodDetailView podRef={c.pod} onBack={() => setPod(undefined)} onSwitch={setPod} />
+          </div>
+        )}
+      </>
+    );
   }
 
   return (
@@ -464,61 +535,25 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
           onNew={() => openTab({ kind: "view", view: "overview" })}
         />
 
-        {content.kind === "database" ? (
-          <div className="min-h-0 flex-1">
-            {activeDb ? (
-              <DatabaseView key={`${activeDb.id}:${revisions[activeDb.id] ?? 0}`} connection={activeDb} />
-            ) : (
-              <p className="p-6 text-sm text-muted-foreground">This database connection no longer exists.</p>
-            )}
-          </div>
-        ) : (
-          <>
-            {!content.pod && (
-              <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b px-6">
-                <h1 className="text-lg font-semibold">{NAV_ITEMS.find((i) => i.id === content.view)?.label}</h1>
-                {showNamespace && (
-                  <Select value={namespace} onValueChange={(v) => selectNamespace((v as string) ?? ALL)}>
-                    <SelectTrigger className="w-56">
-                      <SelectValue>{(v: string) => (v === ALL ? "All namespaces" : v)}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={ALL}>All namespaces</SelectItem>
-                      {(namespaces.data ?? []).map((n) => (
-                        <SelectItem key={n} value={n}>
-                          {n}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-              </header>
-            )}
-            <div key={active.id} className="flex-1 overflow-y-auto p-6">
-              {content.pod ? (
-                <PodDetailView podRef={content.pod} onBack={() => setPod(undefined)} onSwitch={setPod} />
-              ) : content.view === "overview" ? (
-                <OverviewView />
-              ) : content.view === "portmappings" ? (
-                <PortMappingsView namespace={ns} />
-              ) : (
-                <ResourceView
-                  key={content.view}
-                  kind={content.view}
-                  namespace={ns}
-                  onSelect={
-                    content.view === "pods"
-                      ? (p) =>
-                          p.metadata?.name &&
-                          setPod({ namespace: p.metadata.namespace ?? "default", name: p.metadata.name })
-                      : undefined
-                  }
-                  rowActions={content.view === "pods" ? (p) => <PodActions pod={p as Pod} variant="menu" /> : undefined}
-                />
-              )}
-            </div>
-          </>
-        )}
+        {/* Every tab stays mounted so it resumes where it was left; only the
+            active one is visible. Hidden tabs keep their layout (and so their
+            scroll positions) and pause polling via TabActiveContext. */}
+        <div className="relative min-h-0 flex-1">
+          {tabs.map((tab) => {
+            const isActive = tab.id === active.id;
+            return (
+              <div
+                key={tab.id}
+                role="tabpanel"
+                aria-hidden={!isActive}
+                inert={!isActive}
+                className={cn("absolute inset-0 flex flex-col", !isActive && "invisible")}
+              >
+                <TabActiveContext.Provider value={isActive}>{renderTab(tab, isActive)}</TabActiveContext.Provider>
+              </div>
+            );
+          })}
+        </div>
       </main>
 
       <DbConnectionDialog

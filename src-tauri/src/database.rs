@@ -397,7 +397,7 @@ async fn open(ssh: &SshSession, id: i64, n: &Normalized, password: Option<String
                     // TLS when the server offers it (e.g. RDS). The tunnel is
                     // already encrypted up to the SSH host.
                     .ssl_mode(PgSslMode::Prefer)
-                    .application_name("kubedaash");
+                    .application_name("kubedash");
                 if let Some(p) = &password {
                     opts = opts.password(p);
                 }
@@ -796,7 +796,7 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir()
-            .join(format!("kubedaash-dbtest-{}", std::process::id()))
+            .join(format!("kubedash-dbtest-{}", std::process::id()))
             .join(format!("{n}.db"));
         let c = crate::db::open(&path).unwrap();
         c.execute(

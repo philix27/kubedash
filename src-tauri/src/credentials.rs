@@ -460,7 +460,7 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir()
-            .join(format!("kubedaash-test-{}", std::process::id()))
+            .join(format!("kubedash-test-{}", std::process::id()))
             .join(format!("{n}.db"));
         crate::db::open(&path).unwrap()
     }
@@ -484,7 +484,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let key = std::env::temp_dir().join(format!("kubedaash-{nanos}.pem"));
+        let key = std::env::temp_dir().join(format!("kubedash-{nanos}.pem"));
         std::fs::write(&key, "dummy").unwrap();
         key.to_string_lossy().to_string()
     }

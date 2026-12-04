@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    kubedaash_lib::run()
+    kubedash_lib::run()
 }

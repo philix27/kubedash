@@ -7,7 +7,9 @@
 
 use crate::error::{AppError, AppResult};
 
-const SERVICE: &str = "com.kubedaash.app";
+const SERVICE: &str = "com.kubedash.app";
+/// Service name used before the app was renamed from "kubedaash".
+const LEGACY_SERVICE: &str = "com.kubedaash.app";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKind {
@@ -78,6 +80,30 @@ impl SecretStore for KeychainStore {
             Err(e) => Err(keychain_err(e)),
         }
     }
+}
+
+/// Moves secrets saved under the pre-rename Keychain service to the current
+/// one. `items` are the (id, kind) pairs the database says exist. Safe to run
+/// on every start: only items still under the old service are touched.
+pub fn migrate_legacy_keychain(items: &[(i64, SecretKind)]) -> AppResult<usize> {
+    let mut moved = 0;
+    for &(id, kind) in items {
+        let old = keyring::Entry::new(LEGACY_SERVICE, &account(id, kind)).map_err(keychain_err)?;
+        let value = match old.get_password() {
+            Ok(v) => v,
+            Err(keyring::Error::NoEntry) => continue,
+            Err(e) => return Err(keychain_err(e)),
+        };
+        if KeychainStore.get(id, kind)?.is_none() {
+            KeychainStore.set(id, kind, &value)?;
+        }
+        match old.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(keychain_err(e)),
+        }
+        moved += 1;
+    }
+    Ok(moved)
 }
 
 /// In-memory store for tests, so they never touch the real Keychain.

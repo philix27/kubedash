@@ -12,15 +12,46 @@ use std::sync::Mutex;
 
 use tauri::Manager;
 
+/// The app was called "kubedaash" (identifier com.kubedaash.app) before. On
+/// the first start under the new name, copy the saved connections database
+/// over from the old data folder. The old folder is left in place.
+fn migrate_legacy_data_dir(data_dir: &std::path::Path, db_path: &std::path::Path) -> std::io::Result<()> {
+    if db_path.exists() {
+        return Ok(());
+    }
+    let Some(legacy_dir) = data_dir.parent().map(|p| p.join("com.kubedaash.app")) else {
+        return Ok(());
+    };
+    let legacy_db = legacy_dir.join("kubedaash.db");
+    if !legacy_db.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(data_dir)?;
+    // WAL mode: the -wal file may hold committed changes not yet in the main file.
+    for suffix in ["-wal", "-shm"] {
+        let from = legacy_dir.join(format!("kubedaash.db{suffix}"));
+        if from.exists() {
+            std::fs::copy(&from, data_dir.join(format!("kubedash.db{suffix}")))?;
+        }
+    }
+    std::fs::copy(&legacy_db, db_path)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            // e.g. ~/Library/Application Support/com.kubedaash.app/kubedaash.db on macOS
-            let db_path = app.path().app_data_dir()?.join("kubedaash.db");
+            // e.g. ~/Library/Application Support/com.kubedash.app/kubedash.db on macOS
+            let data_dir = app.path().app_data_dir()?;
+            let db_path = data_dir.join("kubedash.db");
+            migrate_legacy_data_dir(&data_dir, &db_path)?;
             let mut conn = db::open(&db_path)?;
+            if let Err(e) = secrets::migrate_legacy_keychain(&db::secret_items(&conn)?) {
+                eprintln!("could not move Keychain items from the old app name: {e}");
+            }
 
             // Passwords and passphrases live in the macOS Keychain.
             let store = secrets::KeychainStore;

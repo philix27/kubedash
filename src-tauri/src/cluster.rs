@@ -101,10 +101,10 @@ impl ClusterState {
 /// the root-owned k3s / kubeadm admin configs.
 const FIND_KUBECONFIG: &str = r##"sh -c '
 for f in "${KUBECONFIG%%:*}" "$HOME/.kube/config" /etc/rancher/k3s/k3s.yaml /etc/kubernetes/admin.conf; do
-  if [ -n "$f" ] && [ -r "$f" ]; then echo "#kubedaash:$f"; cat "$f"; exit 0; fi
+  if [ -n "$f" ] && [ -r "$f" ]; then echo "#kubedash:$f"; cat "$f"; exit 0; fi
 done
 for f in /etc/rancher/k3s/k3s.yaml /etc/kubernetes/admin.conf; do
-  if sudo -n test -r "$f" 2>/dev/null; then echo "#kubedaash:$f"; sudo -n cat "$f"; exit 0; fi
+  if sudo -n test -r "$f" 2>/dev/null; then echo "#kubedash:$f"; sudo -n cat "$f"; exit 0; fi
 done
 exit 3'"##;
 
@@ -122,7 +122,7 @@ async fn fetch_kubeconfig(ssh: &SshSession) -> AppResult<(String, Kubeconfig)> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
-    let path = first.strip_prefix("#kubedaash:").unwrap_or("unknown").to_string();
+    let path = first.strip_prefix("#kubedash:").unwrap_or("unknown").to_string();
     let config = Kubeconfig::from_yaml(rest)
         .map_err(|e| AppError::Kube(format!("could not parse kubeconfig {path}: {e}")))?;
     Ok((path, config))

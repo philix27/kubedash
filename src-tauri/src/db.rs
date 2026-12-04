@@ -80,6 +80,28 @@ pub fn open(path: &Path) -> AppResult<Connection> {
     Ok(conn)
 }
 
+/// Every Keychain secret the database says exists, as (id, kind).
+pub fn secret_items(conn: &Connection) -> AppResult<Vec<(i64, crate::secrets::SecretKind)>> {
+    use crate::secrets::SecretKind;
+    let mut items = Vec::new();
+    let mut stmt = conn.prepare("SELECT id, has_password, has_passphrase FROM ssh_credentials")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))?;
+    for row in rows {
+        let (id, pw, pp) = row?;
+        if pw {
+            items.push((id, SecretKind::Password));
+        }
+        if pp {
+            items.push((id, SecretKind::Passphrase));
+        }
+    }
+    let mut stmt = conn.prepare("SELECT id FROM db_connections WHERE has_password = 1")?;
+    for id in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+        items.push((id?, SecretKind::DbPassword));
+    }
+    Ok(items)
+}
+
 fn migrate(conn: &mut Connection) -> AppResult<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
