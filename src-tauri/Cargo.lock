@@ -2601,12 +2601,15 @@ name = "kubedash"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "block2",
  "chrono",
  "futures",
  "http",
  "k8s-openapi",
  "keyring",
  "kube",
+ "objc2",
+ "objc2-foundation",
  "rusqlite",
  "russh",
  "secrecy",

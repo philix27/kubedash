@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { useReload } from "@/hooks/use-reload";
 import { errorMessage } from "@/lib/credentials";
 import { podLogs, streamLogs, type PodRef } from "@/lib/pods";
 
@@ -196,6 +197,7 @@ export function ContainerLogsTab({ pod, podRef }: { pod: Pod; podRef: PodRef }) 
   const [error, setError] = useState<string | null>(null);
   const [fetchedAt, setFetchedAt] = useState<Date | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  useReload(() => setReloadKey((k) => k + 1));
 
   const selected = options.find((o) => o.name === container);
   const canPrevious = (selected?.restarts ?? 0) > 0;

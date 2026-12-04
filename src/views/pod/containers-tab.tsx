@@ -3,6 +3,7 @@ import type { Container, ContainerStatus, Pod, Probe } from "kubernetes-types/co
 import {
   Box,
   Copy,
+  Download,
   Eye,
   EyeOff,
   HardDrive,
@@ -11,6 +12,7 @@ import {
   Loader2,
   Network,
   Pencil,
+  Plus,
   Search,
   SquareTerminal,
   Variable,
@@ -29,17 +31,21 @@ import { usePolling } from "@/hooks/use-polling";
 import { age, formatBytes, formatCores, formatPercent, parseCpu, parseMemory } from "@/lib/cluster";
 import { errorMessage } from "@/lib/credentials";
 import {
+  containerConfigValues,
   envEditTarget,
+  exportContainerEnv,
   isDevNamespace,
   podMetrics,
   revealContainerSecrets,
+  type ConfigEnv,
   type EnvEditTarget,
   type PodRef,
   type RevealedEnv,
 } from "@/lib/pods";
 import { EnvEditor } from "@/views/pod/env-editor";
+import { canEditRow, EnvAddDialog, EnvRowDialog, type EditableRow } from "@/views/pod/env-row-dialog";
 import { cn } from "@/lib/utils";
-import { envRows, SOURCE_LABEL, type EnvRow } from "@/views/pod/env-rows";
+import { envRows, SOURCE_LABEL } from "@/views/pod/env-rows";
 
 const mono = "font-mono text-xs";
 const SERIES = "#338ced";
@@ -236,16 +242,51 @@ function ValueCell({ value, binary, label }: { value: string; binary?: boolean; 
   );
 }
 
-function EnvironmentSection({ container, podRef }: { container: Container; podRef: PodRef }) {
+function EnvironmentSection({
+  container,
+  podRef,
+  init = false,
+}: {
+  container: Container;
+  podRef: PodRef;
+  init?: boolean;
+}) {
   const rows = useMemo(() => envRows(container), [container]);
   const dev = isDevNamespace(podRef.namespace);
   const hasSecrets = rows.some((r) => r.source === "secret" || r.source === "envFrom-secret");
   const [query, setQuery] = useState("");
   const [revealed, setRevealed] = useState<RevealedEnv[] | null>(null);
   const [revealing, setRevealing] = useState(false);
+  const hasConfigMaps = rows.some((r) => r.source === "configmap" || r.source === "envFrom-configmap");
+  /** Current values of configmap-backed variables, loaded for editing. */
+  const [configValues, setConfigValues] = useState<ConfigEnv[]>([]);
   /** Set while editing: where the changes will be written. */
   const [editTarget, setEditTarget] = useState<EnvEditTarget | null>(null);
   const [preparingEdit, setPreparingEdit] = useState(false);
+  /** The "add variable" popup is open. */
+  const [adding, setAdding] = useState(false);
+
+  /** Row being edited in the popup. */
+  const [editingRow, setEditingRow] = useState<EditableRow | null>(null);
+  const [exporting, setExporting] = useState(false);
+
+  /** The backend asks for Touch ID / password, then where to save. */
+  async function exportEnv() {
+    setExporting(true);
+    try {
+      const result = await exportContainerEnv(podRef, container.name);
+      if (!result) return; // cancelled
+      const skipped = result.skipped ? `, ${result.skipped} left as comments` : "";
+      toast.success(`Exported ${result.variables} variable${result.variables === 1 ? "" : "s"}${skipped}`, {
+        description:
+          result.path + (result.secretsIncluded ? " · contains secret values in plain text, keep it private." : ""),
+      });
+    } catch (err) {
+      toast.error("Could not export environment variables", { description: errorMessage(err) });
+    } finally {
+      setExporting(false);
+    }
+  }
 
   // Leave edit mode when switching pods / containers.
   useEffect(() => () => setEditTarget(null), [podRef.namespace, podRef.name, container.name]);
@@ -269,12 +310,13 @@ function EnvironmentSection({ container, podRef }: { container: Container; podRe
     }
   }
 
-  /** Edit mode needs the owning workload and (for secret rows) current values. */
+  /** Edit mode needs the owning workload and (for secret / configmap rows) current values. */
   async function startEdit() {
     setPreparingEdit(true);
     try {
       const target = await envEditTarget(podRef);
       if (hasSecrets && !revealed) setRevealed(await revealContainerSecrets(podRef, container.name));
+      setConfigValues(hasConfigMaps ? await containerConfigValues(podRef, container.name) : []);
       setEditTarget(target);
     } catch (err) {
       toast.error("Can't edit these variables", { description: errorMessage(err) });
@@ -291,7 +333,7 @@ function EnvironmentSection({ container, podRef }: { container: Container; podRe
   const byKey = new Map((revealed ?? []).filter((r) => !r.fromEnvFrom).map((r) => [`${r.secret}/${r.key}`, r]));
 
   // With values revealed, expand `envFrom` secrets into one row per key.
-  const displayRows: (EnvRow & { revealed?: RevealedEnv })[] = rows.flatMap((r) => {
+  const displayRows: EditableRow[] = rows.flatMap((r) => {
     if (r.source === "envFrom-secret" && revealed) {
       const keys = revealed.filter((x) => x.fromEnvFrom && x.secret === r.ref);
       if (keys.length)
@@ -315,9 +357,9 @@ function EnvironmentSection({ container, podRef }: { container: Container; podRe
   return (
     <Section
       icon={Variable}
-      title={`Environment variables (${rows.length})`}
+      title={`${container.name}${init ? " (init)" : ""} · ${rows.length} variable${rows.length === 1 ? "" : "s"}`}
       aside={
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-end gap-3">
           {editTarget ? (
             <Badge variant="outline" className="gap-1.5" style={{ borderColor: `${STATUS_COLORS.warning}80` }}>
               <Pencil className="size-3" /> Editing
@@ -356,10 +398,34 @@ function EnvironmentSection({ container, podRef }: { container: Container; podRe
                     <EyeOff className="size-3.5" /> Secrets hidden (not a dev namespace)
                   </span>
                 ))}
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={exportEnv}
+                disabled={exporting || rows.length === 0}
+                title="Save as a .env file. Asks for Touch ID or your Mac password first."
+              >
+                {exporting ? <Loader2 className="animate-spin" /> : <Download />} Export
+              </Button>
               {dev && (
-                <Button variant="outline" size="xs" onClick={startEdit} disabled={preparingEdit}>
-                  {preparingEdit ? <Loader2 className="animate-spin" /> : <Pencil />} Edit
-                </Button>
+                <>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => setAdding(true)}
+                    title="Add a new environment variable"
+                  >
+                    <Plus /> Add
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={startEdit}
+                    disabled={preparingEdit}
+                  >
+                    {preparingEdit ? <Loader2 className="animate-spin" /> : <Pencil />} Edit
+                  </Button>
+                </>
               )}
             </>
           )}
@@ -372,6 +438,7 @@ function EnvironmentSection({ container, podRef }: { container: Container; podRe
           podRef={podRef}
           rows={rows}
           revealed={revealed}
+          configValues={configValues}
           target={editTarget}
           onCancel={stopEdit}
           onApplied={stopEdit}
@@ -395,6 +462,7 @@ function EnvironmentSection({ container, podRef }: { container: Container; podRe
                   <TableHead className="w-[30%]">Name</TableHead>
                   <TableHead>Value</TableHead>
                   <TableHead className="w-[25%]">Source</TableHead>
+                  {dev && <TableHead className="w-10" />}
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -431,12 +499,47 @@ function EnvironmentSection({ container, podRef }: { container: Container; podRe
                         {r.ref && <span className={cn(mono, "break-all text-muted-foreground")}>{r.ref}</span>}
                       </div>
                     </TableCell>
+                    {dev && (
+                      <TableCell className="text-right align-top">
+                        {canEditRow(r) && (
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            title={`Edit ${r.name}`}
+                            aria-label={`Edit ${r.name}`}
+                            onClick={() => setEditingRow(r)}
+                          >
+                            <Pencil />
+                          </Button>
+                        )}
+                      </TableCell>
+                    )}
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
           )}
         </>
+      )}
+      {adding && (
+        <EnvAddDialog
+          podRef={podRef}
+          container={container}
+          existingNames={rows.filter((r) => !r.source.startsWith("envFrom")).map((r) => r.name)}
+          onClose={() => setAdding(false)}
+        />
+      )}
+      {editingRow && (
+        <EnvRowDialog
+          podRef={podRef}
+          container={container}
+          row={editingRow}
+          onClose={(saved) => {
+            setEditingRow(null);
+            // Values shown were read before the change.
+            if (saved) setRevealed(null);
+          }}
+        />
       )}
     </Section>
   );
@@ -449,13 +552,11 @@ function ContainerCard({
   status,
   init,
   usage,
-  podRef,
 }: {
   container: Container;
   status?: ContainerStatus;
   init: boolean;
   usage?: { cpu: number; memory: number };
-  podRef: PodRef;
 }) {
   const state = containerState(status);
   const last = status?.lastState?.terminated;
@@ -605,10 +706,22 @@ function ContainerCard({
             )}
           </Section>
         </div>
-
-        <EnvironmentSection container={container} podRef={podRef} />
       </CardContent>
     </Card>
+  );
+}
+
+/** Environment variables of every container, one section each. */
+export function EnvironmentTab({ pod, podRef }: { pod: Pod; podRef: PodRef }) {
+  return (
+    <div className="space-y-4">
+      {(pod.spec?.initContainers ?? []).map((c) => (
+        <EnvironmentSection key={`init-${c.name}`} container={c} podRef={podRef} init />
+      ))}
+      {(pod.spec?.containers ?? []).map((c) => (
+        <EnvironmentSection key={c.name} container={c} podRef={podRef} />
+      ))}
+    </div>
   );
 }
 
@@ -624,7 +737,6 @@ export function ContainersTab({ pod, podRef }: { pod: Pod; podRef: PodRef }) {
           container={c}
           init
           status={initStatuses.find((s) => s.name === c.name)}
-          podRef={podRef}
         />
       ))}
       {(pod.spec?.containers ?? []).map((c) => (
@@ -634,7 +746,6 @@ export function ContainersTab({ pod, podRef }: { pod: Pod; podRef: PodRef }) {
           init={false}
           status={statuses.find((s) => s.name === c.name)}
           usage={metrics.data?.find((m) => m.name === c.name)}
-          podRef={podRef}
         />
       ))}
     </div>

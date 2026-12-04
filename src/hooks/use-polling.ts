@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useReload } from "@/hooks/use-reload";
 import { useTabActive } from "@/hooks/use-tab-active";
 import { errorMessage } from "@/lib/credentials";
 
@@ -18,7 +19,7 @@ interface PollingState<T> {
  * Calls `fetcher` now, whenever `deps` change, and every `intervalMs`.
  * Keeps the last good data visible while a refresh is in flight or fails.
  * Pauses while its tab is in the background, and refreshes on return if the
- * data is older than one interval.
+ * data is older than one interval. Also refreshes on ⌘R / Ctrl+R.
  */
 export function usePolling<T>(
   fetcher: () => Promise<T>,
@@ -63,6 +64,8 @@ export function usePolling<T>(
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, intervalMs, run]);
+
+  useReload(run);
 
   // Back in view: catch up if a refresh was skipped.
   useEffect(() => {

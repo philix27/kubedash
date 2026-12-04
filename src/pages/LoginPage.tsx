@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
+
+import { useReload } from "@/hooks/use-reload";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { isTauri } from "@tauri-apps/api/core";
 import { homeDir, join } from "@tauri-apps/api/path";
@@ -116,6 +118,7 @@ export function LoginPage({ onConnect }: LoginPageProps) {
   useEffect(() => {
     refresh();
   }, [refresh]);
+  useReload(refresh);
 
   const update = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm((f) => ({ ...f, [key]: value }));

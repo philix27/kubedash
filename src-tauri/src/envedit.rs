@@ -5,7 +5,9 @@
 //! - literal variables → the owning Deployment / StatefulSet / DaemonSet's pod
 //!   template (Kubernetes then rolls out new pods);
 //! - secret-backed variables → the referenced Secret's key, followed by a
-//!   rollout restart of the workload (env is read at container start).
+//!   rollout restart of the workload (env is read at container start);
+//! - configmap-backed variables → the referenced ConfigMap's key, likewise
+//!   followed by a rollout restart.
 //!
 //! Changes are sent as strategic-merge patches containing only the edited
 //! entries, with the workload's resourceVersion as a precondition, so fields
@@ -17,7 +19,7 @@ use base64::Engine;
 use k8s_openapi::{
     api::{
         apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
-        core::v1::{Container, Pod, PodTemplateSpec, Secret},
+        core::v1::{ConfigMap, Container, Pod, PodTemplateSpec, Secret},
     },
     apimachinery::pkg::apis::meta::v1::ObjectMeta,
 };
@@ -168,6 +170,101 @@ pub async fn env_edit_target(
     })
 }
 
+/// A configmap-backed environment variable with its current value.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigEnv {
+    /// Environment variable name as the container sees it.
+    pub name: String,
+    pub config_map: String,
+    pub key: String,
+    /// None when the ConfigMap or key does not exist (e.g. an optional ref).
+    pub value: Option<String>,
+    /// Set when the variable comes from `envFrom` (all keys of a ConfigMap).
+    pub from_env_from: bool,
+    /// The ConfigMap is marked `immutable` and can't be changed.
+    pub immutable: bool,
+}
+
+/// Resolves the configmap-backed environment variables of one container:
+/// `env[].valueFrom.configMapKeyRef` and `envFrom[].configMapRef` (every key
+/// of `data`; `binaryData` is never exposed as environment). Used by the env
+/// editor, so limited to dev namespaces like editing itself.
+#[tauri::command]
+pub async fn container_config_values(
+    cluster: State<'_, ClusterState>,
+    namespace: String,
+    pod: String,
+    container: String,
+) -> AppResult<Vec<ConfigEnv>> {
+    require_dev(&namespace)?;
+    let client = cluster.client().await?;
+    let spec = Api::<Pod>::namespaced(client.clone(), &namespace)
+        .get(&pod)
+        .await?
+        .spec
+        .unwrap_or_default();
+    let c: Container = spec
+        .containers
+        .into_iter()
+        .chain(spec.init_containers.unwrap_or_default())
+        .find(|c| c.name == container)
+        .ok_or_else(|| AppError::NotFound(format!("container {container} in pod {pod}")))?;
+
+    let api: Api<ConfigMap> = Api::namespaced(client, &namespace);
+    let mut cache: BTreeMap<String, Option<ConfigMap>> = BTreeMap::new();
+    let mut names: Vec<String> = c
+        .env_from
+        .iter()
+        .flatten()
+        .filter_map(|f| f.config_map_ref.as_ref().map(|r| r.name.clone()))
+        .chain(c.env.iter().flatten().filter_map(|e| {
+            e.value_from.as_ref()?.config_map_key_ref.as_ref().map(|r| r.name.clone())
+        }))
+        .collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let cm = api.get_opt(&name).await.map_err(|e| match e {
+            kube::Error::Api(s) if s.code == 403 => AppError::Forbidden(format!(
+                "Your cluster user is not allowed to read configmap {name} in {namespace}."
+            )),
+            e => e.into(),
+        })?;
+        cache.insert(name, cm);
+    }
+    let immutable = |name: &str| cache.get(name).and_then(|c| c.as_ref()).and_then(|c| c.immutable).unwrap_or(false);
+    let data = |name: &str| cache.get(name).and_then(|c| c.as_ref()).and_then(|c| c.data.clone()).unwrap_or_default();
+
+    let mut out = Vec::new();
+    for from in c.env_from.unwrap_or_default() {
+        let Some(r) = from.config_map_ref else { continue };
+        let prefix = from.prefix.unwrap_or_default();
+        for (key, value) in data(&r.name) {
+            out.push(ConfigEnv {
+                name: format!("{prefix}{key}"),
+                config_map: r.name.clone(),
+                key,
+                value: Some(value),
+                from_env_from: true,
+                immutable: immutable(&r.name),
+            });
+        }
+    }
+    for env in c.env.unwrap_or_default() {
+        let Some(r) = env.value_from.and_then(|v| v.config_map_key_ref) else { continue };
+        out.push(ConfigEnv {
+            name: env.name,
+            value: data(&r.name).remove(&r.key),
+            immutable: immutable(&r.name),
+            config_map: r.name,
+            key: r.key,
+            from_env_from: false,
+        });
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum EnvChange {
@@ -177,6 +274,8 @@ pub enum EnvChange {
     Remove { name: String },
     /// Update one key of a Secret the container already references.
     SetSecret { secret: String, key: String, value: String },
+    /// Update one key of a ConfigMap the container already references.
+    SetConfigMap { config_map: String, key: String, value: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -185,6 +284,7 @@ pub struct EnvUpdateResult {
     pub kind: WorkloadKind,
     pub name: String,
     pub secrets_updated: Vec<String>,
+    pub config_maps_updated: Vec<String>,
     /// Pods are being replaced with the new environment.
     pub restarted: bool,
 }
@@ -195,12 +295,12 @@ fn valid_env_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
+/// New values per key, per Secret / ConfigMap name.
+type KeyUpdates = BTreeMap<String, BTreeMap<String, String>>;
+
 /// Checks the changes against the container and splits them into the env
-/// patch entries and secret updates.
-fn plan(
-    container: &Container,
-    changes: &[EnvChange],
-) -> AppResult<(Vec<Value>, BTreeMap<String, BTreeMap<String, String>>)> {
+/// patch entries, secret updates and configmap updates.
+fn plan(container: &Container, changes: &[EnvChange]) -> AppResult<(Vec<Value>, KeyUpdates, KeyUpdates)> {
     let env = container.env.clone().unwrap_or_default();
     let referenced_secrets: Vec<String> = env
         .iter()
@@ -214,8 +314,21 @@ fn plan(
         )
         .collect();
 
+    let referenced_config_maps: Vec<String> = env
+        .iter()
+        .filter_map(|e| e.value_from.as_ref()?.config_map_key_ref.as_ref().map(|r| r.name.clone()))
+        .chain(
+            container
+                .env_from
+                .iter()
+                .flatten()
+                .filter_map(|f| f.config_map_ref.as_ref().map(|r| r.name.clone())),
+        )
+        .collect();
+
     let mut entries = Vec::new();
-    let mut secrets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut secrets = KeyUpdates::new();
+    let mut config_maps = KeyUpdates::new();
     for change in changes {
         match change {
             EnvChange::SetValue { name, value } => {
@@ -246,9 +359,18 @@ fn plan(
                 }
                 secrets.entry(secret.clone()).or_default().insert(key.clone(), value.clone());
             }
+            EnvChange::SetConfigMap { config_map, key, value } => {
+                if !referenced_config_maps.contains(config_map) {
+                    return Err(AppError::Forbidden(format!(
+                        "ConfigMap {config_map} is not used by container {}; refusing to modify it",
+                        container.name
+                    )));
+                }
+                config_maps.entry(config_map.clone()).or_default().insert(key.clone(), value.clone());
+            }
         }
     }
-    Ok((entries, secrets))
+    Ok((entries, secrets, config_maps))
 }
 
 async fn patch_workload(client: &Client, ns: &str, w: &Workload, body: &Value) -> AppResult<()> {
@@ -300,7 +422,29 @@ pub async fn update_container_env(
             w.kind, w.name
         )));
     };
-    let (entries, secret_updates) = plan(&c, &changes)?;
+    let (entries, secret_updates, config_map_updates) = plan(&c, &changes)?;
+
+    // 0. ConfigMaps (merge patch on `data`, plain text).
+    let config_maps_api: Api<ConfigMap> = Api::namespaced(client.clone(), &namespace);
+    for (config_map, keys) in &config_map_updates {
+        config_maps_api
+            .patch(config_map, &PatchParams::default(), &Patch::Merge(json!({ "data": keys })))
+            .await
+            .map_err(|e| match e {
+                kube::Error::Api(s) if s.code == 403 => AppError::Forbidden(format!(
+                    "Your cluster user may not modify configmap {config_map}: {}",
+                    s.message
+                )),
+                kube::Error::Api(s) if s.code == 404 => {
+                    AppError::NotFound(format!("configmap {config_map} in {namespace}"))
+                }
+                kube::Error::Api(s) if s.code == 422 => AppError::Invalid(format!(
+                    "ConfigMap {config_map} can't be changed (it may be immutable): {}",
+                    s.message
+                )),
+                e => e.into(),
+            })?;
+    }
 
     // 1. Secrets (merge patch on `data`, values base64-encoded).
     let secrets_api: Api<Secret> = Api::namespaced(client.clone(), &namespace);
@@ -319,7 +463,7 @@ pub async fn update_container_env(
     }
 
     // 2. Workload: env entries + restart annotation (always, so a pure secret
-    //    change also rolls the pods). resourceVersion makes it conditional.
+    //    or configmap change also rolls the pods). resourceVersion makes it conditional.
     let restarted_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut container_patch = json!({ "name": container });
     if !entries.is_empty() {
@@ -338,6 +482,7 @@ pub async fn update_container_env(
         kind: w.kind,
         name: w.name,
         secrets_updated: secret_updates.into_keys().collect(),
+        config_maps_updated: config_map_updates.into_keys().collect(),
         restarted: true,
     })
 }
@@ -352,21 +497,24 @@ mod tests {
             "env": [
                 { "name": "LOG_LEVEL", "value": "info" },
                 { "name": "DB_PASSWORD", "valueFrom": { "secretKeyRef": { "name": "db", "key": "password" } } },
+                { "name": "REGION", "valueFrom": { "configMapKeyRef": { "name": "app-config", "key": "region" } } },
             ],
-            "envFrom": [{ "secretRef": { "name": "app-secrets" } }],
+            "envFrom": [{ "secretRef": { "name": "app-secrets" } }, { "configMapRef": { "name": "shared-config" } }],
         }))
         .unwrap()
     }
 
     #[test]
     fn plans_literal_and_secret_changes() {
-        let (entries, secrets) = plan(
+        let (entries, secrets, config_maps) = plan(
             &container(),
             &[
                 EnvChange::SetValue { name: "LOG_LEVEL".into(), value: "debug".into() },
                 EnvChange::SetValue { name: "NEW_FLAG".into(), value: "1".into() },
                 EnvChange::SetSecret { secret: "db".into(), key: "password".into(), value: "s3cret".into() },
                 EnvChange::SetSecret { secret: "app-secrets".into(), key: "API_KEY".into(), value: "k".into() },
+                EnvChange::SetConfigMap { config_map: "app-config".into(), key: "region".into(), value: "eu".into() },
+                EnvChange::SetConfigMap { config_map: "shared-config".into(), key: "MODE".into(), value: "x".into() },
             ],
         )
         .unwrap();
@@ -374,6 +522,8 @@ mod tests {
         assert_eq!(entries[0], json!({ "name": "LOG_LEVEL", "value": "debug" }));
         assert_eq!(secrets["db"]["password"], "s3cret");
         assert_eq!(secrets["app-secrets"]["API_KEY"], "k");
+        assert_eq!(config_maps["app-config"]["region"], "eu");
+        assert_eq!(config_maps["shared-config"]["MODE"], "x");
     }
 
     #[test]
@@ -381,6 +531,8 @@ mod tests {
         let c = container();
         // Secret not referenced by this container.
         assert!(plan(&c, &[EnvChange::SetSecret { secret: "other".into(), key: "x".into(), value: "y".into() }]).is_err());
+        // ConfigMap not referenced by this container.
+        assert!(plan(&c, &[EnvChange::SetConfigMap { config_map: "other".into(), key: "x".into(), value: "y".into() }]).is_err());
         // Overwriting a secret-backed variable with a literal.
         assert!(plan(&c, &[EnvChange::SetValue { name: "DB_PASSWORD".into(), value: "x".into() }]).is_err());
         // Invalid name.
@@ -388,7 +540,7 @@ mod tests {
         // Removing something not set directly.
         assert!(plan(&c, &[EnvChange::Remove { name: "API_KEY".into() }]).is_err());
         // Removing a reference entry is allowed.
-        let (entries, _) = plan(&c, &[EnvChange::Remove { name: "DB_PASSWORD".into() }]).unwrap();
+        let (entries, _, _) = plan(&c, &[EnvChange::Remove { name: "DB_PASSWORD".into() }]).unwrap();
         assert_eq!(entries[0], json!({ "name": "DB_PASSWORD", "$patch": "delete" }));
     }
 

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowLeft, Boxes, CalendarClock, FileCode2, FileText, Info, Radio } from "lucide-react";
+import { ArrowLeft, Boxes, CalendarClock, FileCode2, FileText, Info, Radio, Variable } from "lucide-react";
 
 import { StatusLabel } from "@/components/status";
 import { Button } from "@/components/ui/button";
@@ -11,12 +11,12 @@ import { age } from "@/lib/cluster";
 import { getPod, type PodRef } from "@/lib/pods";
 import { ErrorCard } from "@/views/OverviewView";
 import { ContainerLogsTab, LiveLogsTab } from "@/views/pod/pod-logs";
-import { ContainersTab } from "@/views/pod/containers-tab";
+import { ContainersTab, EnvironmentTab } from "@/views/pod/containers-tab";
 import { EventsTab, ManifestTab, PodOverviewTab } from "@/views/pod/pod-info";
 import { PodSwitcher } from "@/views/pod/pod-switcher";
 import { PodActions } from "@/views/pod/pod-actions";
 
-type TabId = "overview" | "containers" | "live" | "logs" | "events" | "yaml";
+type TabId = "overview" | "containers" | "env" | "live" | "logs" | "events" | "yaml";
 
 export function PodDetailView({
   podRef,
@@ -82,6 +82,7 @@ export function PodDetailView({
               [
                 ["overview", "Overview", Info],
                 ["containers", `Containers (${containers + (pod.spec?.initContainers?.length ?? 0)})`, Boxes],
+                ["env", "Environment", Variable],
                 ["live", "Live logs", Radio],
                 ["logs", "Container logs", FileText],
                 ["events", "Events", CalendarClock],
@@ -103,6 +104,9 @@ export function PodDetailView({
           </TabsContent>
           <TabsContent value="containers" className="pt-2">
             <ContainersTab pod={pod} podRef={ref} />
+          </TabsContent>
+          <TabsContent value="env" className="pt-2">
+            <EnvironmentTab pod={pod} podRef={ref} />
           </TabsContent>
           <TabsContent value="live" className="pt-2">
             <LiveLogsTab pod={pod} podRef={ref} />

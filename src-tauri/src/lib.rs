@@ -1,8 +1,10 @@
+mod auth;
 mod cluster;
 mod credentials;
 mod database;
 mod db;
 mod envedit;
+mod envexport;
 mod error;
 mod pods;
 mod secrets;
@@ -84,6 +86,8 @@ pub fn run() {
             pods::pod_action,
             envedit::env_edit_target,
             envedit::update_container_env,
+            envedit::container_config_values,
+            envexport::export_container_env,
             database::list_db_connections,
             database::save_db_connection,
             database::delete_db_connection,

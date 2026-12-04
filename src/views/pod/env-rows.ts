@@ -13,6 +13,8 @@ export interface EnvRow {
   /** For secret-backed rows: the Secret and key the value is stored in. */
   secretName?: string;
   key?: string;
+  /** For configmap-backed rows: the ConfigMap the value is stored in (with `key`). */
+  configMapName?: string;
 }
 
 export const SOURCE_LABEL: Record<EnvSource, string> = {
@@ -51,7 +53,13 @@ function envRow(e: EnvVar): EnvRow {
       key: f.secretKeyRef.key,
     };
   if (f.configMapKeyRef)
-    return { name: e.name, source: "configmap", ref: `${f.configMapKeyRef.name} · ${f.configMapKeyRef.key}` };
+    return {
+      name: e.name,
+      source: "configmap",
+      ref: `${f.configMapKeyRef.name} · ${f.configMapKeyRef.key}`,
+      configMapName: f.configMapKeyRef.name,
+      key: f.configMapKeyRef.key,
+    };
   if (f.fieldRef) return { name: e.name, source: "field", ref: f.fieldRef.fieldPath };
   return { name: e.name, source: "resource", ref: f.resourceFieldRef?.resource };
 }

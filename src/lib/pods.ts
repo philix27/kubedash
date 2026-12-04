@@ -90,12 +90,29 @@ export interface EnvEditTarget {
 export type EnvChange =
   | { op: "setValue"; name: string; value: string }
   | { op: "remove"; name: string }
-  | { op: "setSecret"; secret: string; key: string; value: string };
+  | { op: "setSecret"; secret: string; key: string; value: string }
+  | { op: "setConfigMap"; configMap: string; key: string; value: string };
+
+/** A configmap-backed variable with its current value. */
+export interface ConfigEnv {
+  name: string;
+  configMap: string;
+  key: string;
+  /** null when the ConfigMap or key does not exist. */
+  value: string | null;
+  fromEnvFrom: boolean;
+  /** The ConfigMap is immutable and can't be changed. */
+  immutable: boolean;
+}
+
+export const containerConfigValues = ({ namespace, name }: PodRef, container: string) =>
+  invoke<ConfigEnv[]>("container_config_values", { namespace, pod: name, container });
 
 export interface EnvUpdateResult {
   kind: EnvEditTarget["kind"];
   name: string;
   secretsUpdated: string[];
+  configMapsUpdated: string[];
   restarted: boolean;
 }
 
@@ -104,6 +121,25 @@ export const envEditTarget = ({ namespace, name }: PodRef) =>
 
 export const updateContainerEnv = ({ namespace, name }: PodRef, container: string, changes: EnvChange[]) =>
   invoke<EnvUpdateResult>("update_container_env", { namespace, pod: name, container, changes });
+
+// --- environment export -----------------------------------------------------
+
+export interface EnvExport {
+  path: string;
+  /** Variables written with a value. */
+  variables: number;
+  /** Variables left as a comment (hidden secrets, runtime fields, missing sources). */
+  skipped: number;
+  secretsIncluded: boolean;
+}
+
+/**
+ * Saves the container's environment as a `.env` file. The backend first asks
+ * for Touch ID or the Mac password, then where to save. Resolves to null when
+ * the user cancels either.
+ */
+export const exportContainerEnv = ({ namespace, name }: PodRef, container: string) =>
+  invoke<EnvExport | null>("export_container_env", { namespace, pod: name, container });
 
 // --- restart / stop ---------------------------------------------------------
 

@@ -20,6 +20,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatBytes } from "@/lib/cluster";
+import { useReload } from "@/hooks/use-reload";
 import { errorMessage } from "@/lib/credentials";
 import {
   dbLocation,
@@ -76,6 +77,7 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection.id]);
+  useReload(load);
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -315,6 +317,7 @@ function TableDetail({
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connectionId, table.schema, table.name, limit]);
+  useReload(load);
 
   return (
     <div className="space-y-4">
