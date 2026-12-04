@@ -6,6 +6,7 @@ import { disconnectCluster, type ClusterInfo } from "@/lib/cluster";
 import { errorMessage, type SshCredential } from "@/lib/credentials";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { LoginPage } from "@/pages/LoginPage";
+import { useUpdateCheck } from "@/lib/updater";
 
 interface Session {
   credential: SshCredential;
@@ -14,6 +15,7 @@ interface Session {
 
 function App() {
   const [session, setSession] = useState<Session | null>(null);
+  useUpdateCheck();
 
   async function disconnect() {
     try {

@@ -28,6 +28,9 @@ dist-ssr
 .vite
 coverage
 
+# Release artifacts built by scripts/release.sh
+/release/
+
 # Environment files
 .env
 .env.*
