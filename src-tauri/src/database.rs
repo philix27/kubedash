@@ -17,14 +17,14 @@ use sqlx::{
     Executor, Row as _,
 };
 use tauri::State;
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::sync::Mutex;
 
 use crate::{
     cluster::ClusterState,
     db::Db,
     error::{AppError, AppResult},
     secrets::{SecretKind, SecretStore, Secrets},
-    ssh::{shell_quote, ForwardTo, SshSession},
+    ssh::{shell_quote, ForwardTo, SshSession, UnixTunnel},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -66,6 +66,40 @@ impl Engine {
     }
 }
 
+/// How the connection to the database server itself is encrypted. The SSH
+/// tunnel only covers the hop to the SSH host; when the database is on
+/// another machine (e.g. RDS), the hop from there is protected only by TLS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsMode {
+    /// TLS if the server offers it, certificate not checked.
+    #[default]
+    Prefer,
+    /// TLS required, certificate not checked.
+    Require,
+    /// TLS required; certificate and host name are verified against the
+    /// system's trusted CAs or the given CA file.
+    Verify,
+}
+
+impl TlsMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            TlsMode::Prefer => "prefer",
+            TlsMode::Require => "require",
+            TlsMode::Verify => "verify",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "require" => TlsMode::Require,
+            "verify" => TlsMode::Verify,
+            _ => TlsMode::Prefer,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Saved connections
 // ---------------------------------------------------------------------------
@@ -85,6 +119,9 @@ pub struct DbConnection {
     pub database: Option<String>,
     pub has_password: bool,
     pub last_used_at: Option<String>,
+    pub tls_mode: TlsMode,
+    /// Local CA certificate file (PEM) used with `TlsMode::Verify`.
+    pub ca_cert_path: Option<String>,
 }
 
 /// Create (`id: None`) or update. On update a blank password keeps the stored
@@ -104,10 +141,13 @@ pub struct DbConnectionInput {
     #[serde(default)]
     pub clear_password: bool,
     pub database: Option<String>,
+    #[serde(default)]
+    pub tls_mode: TlsMode,
+    pub ca_cert_path: Option<String>,
 }
 
 const SELECT: &str = "SELECT id, credential_id, name, engine, host, port, socket_path, username, database,
-    has_password, last_used_at FROM db_connections";
+    has_password, last_used_at, tls_mode, ca_cert_path FROM db_connections";
 
 fn from_row(row: &Row) -> rusqlite::Result<DbConnection> {
     let engine: String = row.get(3)?;
@@ -123,6 +163,8 @@ fn from_row(row: &Row) -> rusqlite::Result<DbConnection> {
         database: row.get(8)?,
         has_password: row.get(9)?,
         last_used_at: row.get(10)?,
+        tls_mode: TlsMode::parse(&row.get::<_, String>(11)?),
+        ca_cert_path: row.get(12)?,
     })
 }
 
@@ -145,6 +187,8 @@ struct Normalized {
     socket_path: Option<String>,
     username: String,
     database: Option<String>,
+    tls_mode: TlsMode,
+    ca_cert_path: Option<String>,
 }
 
 fn normalize(input: &DbConnectionInput) -> AppResult<Normalized> {
@@ -168,6 +212,13 @@ fn normalize(input: &DbConnectionInput) -> AppResult<Normalized> {
         None => input.engine.default_port(),
     };
     let database = trimmed(input.database.clone());
+    let ca_cert_path = match input.tls_mode {
+        TlsMode::Verify => trimmed(input.ca_cert_path.clone()),
+        _ => None,
+    };
+    if let Some(p) = &ca_cert_path {
+        std::fs::File::open(p).map_err(|e| AppError::Invalid(format!("Cannot read CA certificate {p}: {e}")))?;
+    }
     let name = match input.name.trim() {
         "" => {
             let place = host.clone().unwrap_or_else(|| "socket".into());
@@ -186,6 +237,8 @@ fn normalize(input: &DbConnectionInput) -> AppResult<Normalized> {
         socket_path,
         username,
         database,
+        tls_mode: input.tls_mode,
+        ca_cert_path,
     })
 }
 
@@ -201,16 +254,19 @@ fn save(conn: &mut Connection, store: &dyn SecretStore, input: DbConnectionInput
             }
             tx.execute(
                 "UPDATE db_connections SET name=?2, engine=?3, host=?4, port=?5, socket_path=?6,
-                 username=?7, database=?8, updated_at=CURRENT_TIMESTAMP WHERE id=?1",
-                params![id, n.name, n.engine.as_str(), n.host, n.port, n.socket_path, n.username, n.database],
+                 username=?7, database=?8, tls_mode=?9, ca_cert_path=?10, updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+                params![id, n.name, n.engine.as_str(), n.host, n.port, n.socket_path, n.username, n.database,
+                    n.tls_mode.as_str(), n.ca_cert_path],
             )?;
             id
         }
         None => {
             tx.execute(
-                "INSERT INTO db_connections (credential_id, name, engine, host, port, socket_path, username, database)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![input.credential_id, n.name, n.engine.as_str(), n.host, n.port, n.socket_path, n.username, n.database],
+                "INSERT INTO db_connections (credential_id, name, engine, host, port, socket_path, username, database,
+                     tls_mode, ca_cert_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![input.credential_id, n.name, n.engine.as_str(), n.host, n.port, n.socket_path, n.username, n.database,
+                    n.tls_mode.as_str(), n.ca_cert_path],
             )?;
             tx.last_insert_rowid()
         }
@@ -319,7 +375,8 @@ pub struct DbSessionInfo {
 
 struct DbSession {
     pool: Pool,
-    tunnel: JoinHandle<()>,
+    /// Stops and removes itself when the session is dropped.
+    _tunnel: UnixTunnel,
     info: DbSessionInfo,
 }
 
@@ -353,8 +410,8 @@ impl DbSessions {
 }
 
 async fn shutdown(s: &DbSession) {
+    // The tunnel goes when the last reference to the session is dropped.
     s.pool.close().await;
-    s.tunnel.abort();
 }
 
 /// Where the tunnel should lead. A Postgres socket may be given as its
@@ -385,19 +442,34 @@ async fn forward_target(ssh: &SshSession, engine: Engine, host: Option<&str>, po
 /// Opens a tunnel and a small read-only pool, and reads server details.
 async fn open(ssh: &SshSession, id: i64, n: &Normalized, password: Option<String>) -> AppResult<DbSession> {
     let to = forward_target(ssh, n.engine, n.host.as_deref(), n.port, n.socket_path.as_deref()).await?;
-    let (local_port, tunnel) = ssh.forward_local(to).await?;
+    // A private Unix socket, not a TCP port: no other local user or app can
+    // ride the tunnel (e.g. to a database that trusts the SSH user via peer
+    // auth). For Postgres the file name must be `.s.PGSQL.<port>`.
+    let file_name = match n.engine {
+        Engine::Postgres => format!(".s.PGSQL.{}", n.port),
+        Engine::Mysql => "mysql.sock".to_string(),
+    };
+    let tunnel = ssh.forward_unix(to, &file_name).await?;
+    // Name the server certificate must carry when TLS is verified.
+    let tls_host = n.host.clone().unwrap_or_else(|| "localhost".into());
 
     let connected = async {
         let (pool, info) = match n.engine {
             Engine::Postgres => {
                 let mut opts = PgConnectOptions::new_without_pgpass()
-                    .host("127.0.0.1")
-                    .port(local_port)
+                    .host(&tls_host)
+                    .port(n.port)
+                    .socket(&tunnel.dir)
                     .username(&n.username)
-                    // TLS when the server offers it (e.g. RDS). The tunnel is
-                    // already encrypted up to the SSH host.
-                    .ssl_mode(PgSslMode::Prefer)
+                    .ssl_mode(match n.tls_mode {
+                        TlsMode::Prefer => PgSslMode::Prefer,
+                        TlsMode::Require => PgSslMode::Require,
+                        TlsMode::Verify => PgSslMode::VerifyFull,
+                    })
                     .application_name("kubedash");
+                if let Some(ca) = &n.ca_cert_path {
+                    opts = opts.ssl_root_cert(ca);
+                }
                 if let Some(p) = &password {
                     opts = opts.password(p);
                 }
@@ -430,10 +502,18 @@ async fn open(ssh: &SshSession, id: i64, n: &Normalized, password: Option<String
             }
             Engine::Mysql => {
                 let mut opts = MySqlConnectOptions::new()
-                    .host("127.0.0.1")
-                    .port(local_port)
+                    .host(&tls_host)
+                    .port(n.port)
+                    .socket(&tunnel.socket)
                     .username(&n.username)
-                    .ssl_mode(MySqlSslMode::Preferred);
+                    .ssl_mode(match n.tls_mode {
+                        TlsMode::Prefer => MySqlSslMode::Preferred,
+                        TlsMode::Require => MySqlSslMode::Required,
+                        TlsMode::Verify => MySqlSslMode::VerifyIdentity,
+                    });
+                if let Some(ca) = &n.ca_cert_path {
+                    opts = opts.ssl_ca(ca);
+                }
                 if let Some(p) = &password {
                     opts = opts.password(p);
                 }
@@ -470,13 +550,9 @@ async fn open(ssh: &SshSession, id: i64, n: &Normalized, password: Option<String
     }
     .await;
 
-    match connected {
-        Ok((pool, info)) => Ok(DbSession { pool, tunnel, info }),
-        Err(e) => {
-            tunnel.abort();
-            Err(e)
-        }
-    }
+    // On error the tunnel is dropped here, which stops it.
+    let (pool, info) = connected?;
+    Ok(DbSession { pool, _tunnel: tunnel, info })
 }
 
 /// Connects a saved database (or returns the session already open).
@@ -505,6 +581,8 @@ pub async fn open_database(
         socket_path: saved.socket_path,
         username: saved.username,
         database: saved.database,
+        tls_mode: saved.tls_mode,
+        ca_cert_path: saved.ca_cert_path,
     };
     let session = open(&ssh, id, &n, password).await?;
     let info = session.info.clone();
@@ -820,6 +898,8 @@ mod tests {
             password: Some("s3cret".into()),
             clear_password: false,
             database: Some("orders".into()),
+            tls_mode: TlsMode::Prefer,
+            ca_cert_path: None,
         }
     }
 

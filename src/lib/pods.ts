@@ -65,10 +65,15 @@ export interface RevealedEnv {
 }
 
 /**
- * Same rule the Rust side enforces: a namespace whose name contains "dev".
- * Only used to decide whether to offer the reveal toggle.
+ * Same rule as the Rust side (which enforces it): a dash-separated part of the
+ * name is `dev`, `develop`, `development` or `dev<digits>`. Only used to decide
+ * what the UI offers.
  */
-export const isDevNamespace = (namespace: string) => namespace.toLowerCase().includes("dev");
+export const isDevNamespace = (namespace: string) =>
+  namespace
+    .toLowerCase()
+    .split("-")
+    .some((part) => /^(dev|develop|development|dev\d+)$/.test(part));
 
 export const revealContainerSecrets = (pod: PodRef, container: string) =>
   invoke<RevealedEnv[]>("reveal_container_secrets", { ...pod, container });

@@ -41,7 +41,6 @@ fn migrate_legacy_data_dir(data_dir: &std::path::Path, db_path: &std::path::Path
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // e.g. ~/Library/Application Support/com.kubedash.app/kubedash.db on macOS

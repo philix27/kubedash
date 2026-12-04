@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c1c1c"/>
+      <stop offset="1" stop-color="#000000"/>
+    </linearGradient>
+    <linearGradient id="goldTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F8DC8C"/>
+      <stop offset="1" stop-color="#D4A240"/>
+    </linearGradient>
+    <linearGradient id="goldSide" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#C8922F"/>
+      <stop offset="1" stop-color="#8E6418"/>
+    </linearGradient>
+    <linearGradient id="white" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E4E4E4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- macOS icon grid: 824px rounded square inside a 1024 canvas -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+
+  <!-- Frame -->
+  <polygon points="512,214 770,363 770,661 512,810 254,661 254,363"
+           fill="none" stroke="#D4A240" stroke-width="14" stroke-linejoin="round" stroke-opacity="0.9"/>
+
+  <!-- Pod: isometric cube, faces split by thin black gaps -->
+  <g stroke="#0a0a0a" stroke-width="20" stroke-linejoin="round">
+    <polygon points="512,300 702,410 512,520 322,410" fill="url(#goldTop)"/>
+    <polygon points="322,410 512,520 512,740 322,630" fill="url(#white)"/>
+    <polygon points="512,520 702,410 702,630 512,740" fill="url(#goldSide)"/>
+  </g>
+</svg>

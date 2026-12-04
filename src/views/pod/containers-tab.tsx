@@ -351,7 +351,7 @@ function EnvironmentSection({ container, podRef }: { container: Container; podRe
                 ) : (
                   <span
                     className="flex items-center gap-1.5 text-xs text-muted-foreground"
-                    title="Secret values can only be revealed for pods in namespaces whose name contains “dev”."
+                    title="Secret values can only be revealed for pods in dev namespaces (a name part that is “dev”, e.g. dev, payments-dev, dev2-api)."
                   >
                     <EyeOff className="size-3.5" /> Secrets hidden (not a dev namespace)
                   </span>

@@ -7,6 +7,15 @@ export const ENGINE_LABEL: Record<DbEngine, string> = {
   mysql: "MySQL / MariaDB",
 };
 
+/** Encryption of the hop from the SSH host to the database server. */
+export type TlsMode = "prefer" | "require" | "verify";
+
+export const TLS_LABEL: Record<TlsMode, string> = {
+  prefer: "Prefer (not verified)",
+  require: "Require (not verified)",
+  verify: "Require & verify certificate",
+};
+
 export const DEFAULT_PORT: Record<DbEngine, number> = { postgres: 5432, mysql: 3306 };
 
 /** A saved database connection. The password stays in the Keychain. */
@@ -23,6 +32,8 @@ export interface DbConnection {
   database: string | null;
   hasPassword: boolean;
   lastUsedAt: string | null;
+  tlsMode: TlsMode;
+  caCertPath: string | null;
 }
 
 export interface DbConnectionInput {
@@ -38,6 +49,8 @@ export interface DbConnectionInput {
   password?: string;
   clearPassword?: boolean;
   database?: string | null;
+  tlsMode?: TlsMode;
+  caCertPath?: string | null;
 }
 
 export interface DbSessionInfo {
@@ -89,6 +102,9 @@ export const listDbTables = (id: number) => invoke<TableInfo[]>("list_db_tables"
 
 export const dbTablePreview = (id: number, schema: string, table: string, limit = 100) =>
   invoke<TablePreview>("db_table_preview", { id, schema, table, limit });
+
+/** Hosts that are the SSH host itself, where the tunnel already covers the whole path. */
+export const isLocalHost = (host: string) => ["localhost", "127.0.0.1", "::1", ""].includes(host.trim().toLowerCase());
 
 /** Where the database is, for display: "host:port" or the socket path. */
 export function dbLocation(c: Pick<DbConnection, "host" | "port" | "socketPath">): string {

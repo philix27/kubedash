@@ -60,6 +60,12 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX db_connections_credential ON db_connections(credential_id);
     "#,
+    // v5: TLS settings for the hop from the SSH host to the database.
+    r#"
+    ALTER TABLE db_connections ADD COLUMN tls_mode TEXT NOT NULL DEFAULT 'prefer'
+        CHECK (tls_mode IN ('prefer', 'require', 'verify'));
+    ALTER TABLE db_connections ADD COLUMN ca_cert_path TEXT;
+    "#,
 ];
 
 /// Opens (creating if needed) the database file at `path` and applies any

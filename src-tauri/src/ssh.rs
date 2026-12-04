@@ -118,6 +118,37 @@ pub enum ForwardTo {
     Socket(String),
 }
 
+/// A forwarded Unix socket; see [`SshSession::forward_unix`].
+pub struct UnixTunnel {
+    /// Private (0700) directory holding the socket.
+    pub dir: std::path::PathBuf,
+    pub socket: std::path::PathBuf,
+    task: JoinHandle<()>,
+}
+
+impl Drop for UnixTunnel {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn open_channel(
+    handle: &client::Handle<Handler>,
+    to: &ForwardTo,
+    originator: &str,
+    originator_port: u16,
+) -> Result<russh::Channel<client::Msg>, russh::Error> {
+    match to {
+        ForwardTo::Tcp { host, port } => {
+            handle
+                .channel_open_direct_tcpip(host.clone(), *port as u32, originator.to_string(), originator_port as u32)
+                .await
+        }
+        ForwardTo::Socket(path) => handle.channel_open_direct_streamlocal(path.clone()).await,
+    }
+}
+
 /// Cheap to clone: clones share one SSH connection.
 #[derive(Clone)]
 pub struct SshSession {
@@ -245,7 +276,9 @@ impl SshSession {
     }
 
     /// Listens on 127.0.0.1:<random port> and forwards every connection
-    /// through SSH to `to`.
+    /// through SSH to `to`. Any local process can connect to that port, so use
+    /// this only where the far end authenticates every client itself (the
+    /// Kubernetes API server); prefer [`Self::forward_unix`] otherwise.
     pub async fn forward_local(&self, to: ForwardTo) -> AppResult<(u16, JoinHandle<()>)> {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let local_port = listener.local_addr()?.port();
@@ -256,20 +289,7 @@ impl SshSession {
                 let handle = handle.clone();
                 let to = to.clone();
                 tokio::spawn(async move {
-                    let channel = match to {
-                        ForwardTo::Tcp { host, port } => {
-                            handle
-                                .channel_open_direct_tcpip(
-                                    host,
-                                    port as u32,
-                                    peer.ip().to_string(),
-                                    peer.port() as u32,
-                                )
-                                .await
-                        }
-                        ForwardTo::Socket(path) => handle.channel_open_direct_streamlocal(path).await,
-                    };
-                    match channel {
+                    match open_channel(&handle, &to, &peer.ip().to_string(), peer.port()).await {
                         Ok(channel) => {
                             let mut stream = channel.into_stream();
                             let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
@@ -281,6 +301,54 @@ impl SshSession {
         });
 
         Ok((local_port, task))
+    }
+
+    /// Like [`Self::forward_local`], but listens on a Unix socket named
+    /// `file_name` inside a new directory only the current user can open
+    /// (0700), so other users and sandboxed apps can't use the tunnel.
+    /// Dropping the returned [`UnixTunnel`] stops it and removes the directory.
+    pub async fn forward_unix(&self, to: ForwardTo, file_name: &str) -> AppResult<UnixTunnel> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kubedash-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); // left over from a crashed run with the same pid
+        // mode() applies at creation: never a moment where others can enter.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let socket = dir.join(file_name);
+        // macOS limits socket paths to 104 bytes.
+        if socket.as_os_str().len() > 100 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(AppError::Other(format!("tunnel socket path too long: {}", socket.display())));
+        }
+        let listener = match tokio::net::UnixListener::bind(&socket) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e.into());
+            }
+        };
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+
+        let handle = self.handle.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let handle = handle.clone();
+                let to = to.clone();
+                tokio::spawn(async move {
+                    match open_channel(&handle, &to, "127.0.0.1", 0).await {
+                        Ok(channel) => {
+                            let mut stream = channel.into_stream();
+                            let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                        }
+                        Err(e) => eprintln!("SSH tunnel: could not open channel: {e}"),
+                    }
+                });
+            }
+        });
+
+        Ok(UnixTunnel { dir, socket, task })
     }
 
     pub async fn disconnect(&self) {

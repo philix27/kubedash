@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Cable, Loader2, Network, PlugZap } from "lucide-react";
+import { open as openFile } from "@tauri-apps/plugin-dialog";
+import { Cable, FolderOpen, Loader2, Network, PlugZap, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,9 @@ import { errorMessage } from "@/lib/credentials";
 import {
   DEFAULT_PORT,
   ENGINE_LABEL,
+  isLocalHost,
+  TLS_LABEL,
+  type TlsMode,
   saveDbConnection,
   testDbConnection,
   type DbConnection,
@@ -38,6 +42,10 @@ interface FormState {
   password: string;
   clearPassword: boolean;
   database: string;
+  tlsMode: TlsMode;
+  /** The user picked a TLS mode, so stop choosing one from the host. */
+  tlsTouched: boolean;
+  caCertPath: string;
 }
 
 function initial(existing?: DbConnection | null): FormState {
@@ -53,6 +61,9 @@ function initial(existing?: DbConnection | null): FormState {
       password: "",
       clearPassword: false,
       database: "",
+      tlsMode: "prefer",
+      tlsTouched: false,
+      caCertPath: "",
     };
   }
   return {
@@ -66,6 +77,9 @@ function initial(existing?: DbConnection | null): FormState {
     password: "",
     clearPassword: false,
     database: existing.database ?? "",
+    tlsMode: existing.tlsMode,
+    tlsTouched: true,
+    caCertPath: existing.caCertPath ?? "",
   };
 }
 
@@ -102,6 +116,30 @@ export function DbConnectionDialog({
     setForm((f) => ({ ...f, [key]: value }));
   }
 
+  function setHost(host: string) {
+    // A database on another machine is reached in the clear from the SSH
+    // host unless TLS is on: default to requiring it there.
+    setForm((f) => ({
+      ...f,
+      host,
+      tlsMode: f.tlsTouched ? f.tlsMode : isLocalHost(host) ? "prefer" : "require",
+    }));
+  }
+
+  async function browseCa() {
+    try {
+      const picked = await openFile({
+        title: "Select CA certificate",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Certificate", extensions: ["pem", "crt", "cer"] }],
+      });
+      if (typeof picked === "string") update("caCertPath", picked);
+    } catch (err) {
+      toast.error("Could not open file picker", { description: errorMessage(err) });
+    }
+  }
+
   function setEngine(engine: DbEngine) {
     setForm((f) => ({
       ...f,
@@ -124,6 +162,8 @@ export function DbConnectionDialog({
       password: form.password || undefined,
       clearPassword: !form.password && form.clearPassword,
       database: form.database || null,
+      tlsMode: form.tlsMode,
+      caCertPath: form.tlsMode === "verify" ? form.caCertPath || null : null,
     };
   }
 
@@ -216,7 +256,7 @@ export function DbConnectionDialog({
                   id="db-host"
                   required
                   value={form.host}
-                  onChange={(e) => update("host", e.target.value)}
+                  onChange={(e) => setHost(e.target.value)}
                   placeholder="127.0.0.1 or mydb.xxxx.rds.amazonaws.com"
                   className="font-mono text-xs"
                   spellCheck={false}
@@ -310,6 +350,55 @@ export function DbConnectionDialog({
               spellCheck={false}
               autoCapitalize="off"
             />
+          </div>
+
+          <div className="space-y-2">
+            <Label>TLS to the database</Label>
+            <Select
+              value={form.tlsMode}
+              onValueChange={(v) => v && setForm((f) => ({ ...f, tlsMode: v as TlsMode, tlsTouched: true }))}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue>{(v: TlsMode) => TLS_LABEL[v]}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {(Object.keys(TLS_LABEL) as TlsMode[]).map((m) => (
+                  <SelectItem key={m} value={m}>
+                    {TLS_LABEL[m]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {form.tlsMode === "verify" ? (
+              <div className="space-y-1.5">
+                <div className="flex gap-2">
+                  <Input
+                    value={form.caCertPath}
+                    onChange={(e) => update("caCertPath", e.target.value)}
+                    placeholder="CA file (optional if the system trusts it)"
+                    className="font-mono text-xs"
+                    spellCheck={false}
+                    aria-label="CA certificate file"
+                  />
+                  <Button type="button" variant="outline" onClick={browseCa}>
+                    <FolderOpen /> Browse
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  The certificate must match {form.via === "tcp" && form.host ? <span className="font-mono">{form.host}</span> : "the host"}.
+                  For RDS, use Amazon's <span className="font-mono">global-bundle.pem</span>.
+                </p>
+              </div>
+            ) : (
+              form.via === "tcp" &&
+              !isLocalHost(form.host) && (
+                <p className="flex items-start gap-1.5 text-xs text-[#fbb315]">
+                  <ShieldAlert className="mt-px size-3.5 shrink-0" />
+                  The database is on another machine. Without verification, someone on the network between the SSH
+                  host and it could intercept the connection.
+                </p>
+              )
+            )}
           </div>
 
           <p className="text-xs text-muted-foreground">Passwords are stored in the macOS Keychain.</p>

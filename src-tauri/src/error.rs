@@ -104,6 +104,10 @@ impl From<sqlx::Error> for AppError {
     fn from(e: sqlx::Error) -> Self {
         match e {
             sqlx::Error::Database(db) => AppError::Database(db.message().to_string()),
+            sqlx::Error::Tls(e) => AppError::Database(format!(
+                "TLS failed: {e}. If the certificate can't be verified, choose the server's CA file \
+                 (for RDS, Amazon's global-bundle.pem) or use a TLS mode that doesn't verify."
+            )),
             sqlx::Error::PoolTimedOut => AppError::Database(
                 "timed out connecting. Check the host, port or socket as seen from the SSH host.".into(),
             ),

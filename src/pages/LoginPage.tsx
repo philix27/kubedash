@@ -264,9 +264,12 @@ export function LoginPage({ onConnect }: LoginPageProps) {
     <main className="h-screen overflow-y-auto bg-background text-foreground">
       <div className="mx-auto w-full max-w-5xl px-8 py-10">
         <header className="mb-8 flex items-end justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight">kubedash</h1>
-            <p className="text-sm text-muted-foreground">Choose a connection to open its cluster.</p>
+          <div className="flex items-center gap-3">
+            <img src="/logo.svg" alt="" className="size-11 shrink-0 drop-shadow" draggable={false} />
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight">kubedash</h1>
+              <p className="text-sm text-muted-foreground">Choose a connection to open its cluster.</p>
+            </div>
           </div>
           <Badge variant="outline" className="text-muted-foreground">
             Secrets stored in macOS Keychain

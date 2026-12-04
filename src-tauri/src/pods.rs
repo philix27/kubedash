@@ -325,10 +325,17 @@ pub async fn pod_action(
 // Secret-backed environment variables (dev namespaces only)
 // ---------------------------------------------------------------------------
 
-/// A namespace counts as "dev" when its name contains "dev" (case-insensitive).
-/// Secret values are only ever revealed for pods in such namespaces.
+/// A namespace counts as "dev" when one of its dash-separated parts is `dev`,
+/// `develop`, `development` or `dev<digits>` (case-insensitive): `dev`,
+/// `payments-dev`, `dev2-api` match; `devops` and `prod-devices` don't.
+/// Secret reveal and env editing are only allowed in such namespaces.
 pub fn is_dev_namespace(namespace: &str) -> bool {
-    namespace.to_ascii_lowercase().contains("dev")
+    namespace.to_ascii_lowercase().split('-').any(|part| {
+        matches!(part, "dev" | "develop" | "development")
+            || part
+                .strip_prefix("dev")
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -454,5 +461,11 @@ mod tests {
         assert!(!is_dev_namespace("prod"));
         assert!(!is_dev_namespace("staging"));
         assert!(!is_dev_namespace("default"));
+        assert!(is_dev_namespace("dev2-api"));
+        assert!(is_dev_namespace("team-development"));
+        assert!(!is_dev_namespace("devops"));
+        assert!(!is_dev_namespace("prod-devices"));
+        assert!(!is_dev_namespace("kube-devtools"));
+        assert!(!is_dev_namespace("devx"));
     }
 }
