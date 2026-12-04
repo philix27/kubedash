@@ -177,7 +177,7 @@ fn dedupe(lines: Vec<Line>) -> Vec<Line> {
 
 /// Bare when safe, otherwise double-quoted with the escapes dotenv parsers
 /// and shells agree on.
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     let bare = !value.is_empty()
         && value.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:@%+,=".contains(c));
     if bare {

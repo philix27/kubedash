@@ -6,6 +6,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileInput,
   HardDrive,
   HeartPulse,
   KeyRound,
@@ -44,6 +45,7 @@ import {
 } from "@/lib/pods";
 import { EnvEditor } from "@/views/pod/env-editor";
 import { canEditRow, EnvAddDialog, EnvRowDialog, type EditableRow } from "@/views/pod/env-row-dialog";
+import { SecretImportDialog } from "@/views/pod/secret-import-dialog";
 import { cn } from "@/lib/utils";
 import { envRows, SOURCE_LABEL } from "@/views/pod/env-rows";
 
@@ -265,6 +267,8 @@ function EnvironmentSection({
   const [preparingEdit, setPreparingEdit] = useState(false);
   /** The "add variable" popup is open. */
   const [adding, setAdding] = useState(false);
+  /** The "import keys into Secret" popup is open. */
+  const [importing, setImporting] = useState(false);
 
   /** Row being edited in the popup. */
   const [editingRow, setEditingRow] = useState<EditableRow | null>(null);
@@ -417,6 +421,16 @@ function EnvironmentSection({
                   >
                     <Plus /> Add
                   </Button>
+                  {hasSecrets && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => setImporting(true)}
+                      title="Add or update keys of a Secret from pasted JSON or .env text"
+                    >
+                      <FileInput /> Import to Secret
+                    </Button>
+                  )}
                   <Button
                     variant="outline"
                     size="xs"
@@ -520,6 +534,17 @@ function EnvironmentSection({
             </Table>
           )}
         </>
+      )}
+      {importing && (
+        <SecretImportDialog
+          container={container}
+          podRef={podRef}
+          onClose={(applied) => {
+            setImporting(false);
+            // Shown values may be stale now.
+            if (applied) setRevealed(null);
+          }}
+        />
       )}
       {adding && (
         <EnvAddDialog

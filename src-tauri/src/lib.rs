@@ -7,6 +7,7 @@ mod envedit;
 mod envexport;
 mod error;
 mod pods;
+mod secretimport;
 mod secrets;
 mod ssh;
 
@@ -91,6 +92,8 @@ pub fn run() {
             envedit::update_container_env,
             envedit::container_config_values,
             envexport::export_container_env,
+        secretimport::secret_import_preview,
+        secretimport::secret_import_apply,
             database::list_db_connections,
             database::save_db_connection,
             database::delete_db_connection,

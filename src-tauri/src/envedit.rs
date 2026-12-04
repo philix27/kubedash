@@ -55,7 +55,7 @@ pub struct EditTarget {
 }
 
 /// Detects deployment tools from the usual labels / annotations.
-fn managed_by(meta: &ObjectMeta) -> Option<String> {
+pub(crate) fn managed_by(meta: &ObjectMeta) -> Option<String> {
     let labels = meta.labels.clone().unwrap_or_default();
     let annotations = meta.annotations.clone().unwrap_or_default();
     let has = |m: &BTreeMap<String, String>, k: &str| m.contains_key(k);
@@ -77,7 +77,7 @@ fn managed_by(meta: &ObjectMeta) -> Option<String> {
         .cloned()
 }
 
-fn controller_of(meta: &ObjectMeta) -> Option<(String, String)> {
+pub(crate) fn controller_of(meta: &ObjectMeta) -> Option<(String, String)> {
     meta.owner_references
         .as_ref()?
         .iter()
@@ -86,11 +86,11 @@ fn controller_of(meta: &ObjectMeta) -> Option<(String, String)> {
 }
 
 /// A workload with what editing needs from it.
-struct Workload {
-    kind: WorkloadKind,
-    name: String,
-    meta: ObjectMeta,
-    template: PodTemplateSpec,
+pub(crate) struct Workload {
+    pub(crate) kind: WorkloadKind,
+    pub(crate) name: String,
+    pub(crate) meta: ObjectMeta,
+    pub(crate) template: PodTemplateSpec,
 }
 
 async fn get_workload(client: &Client, ns: &str, kind: WorkloadKind, name: &str) -> AppResult<Workload> {
@@ -117,7 +117,7 @@ async fn get_workload(client: &Client, ns: &str, kind: WorkloadKind, name: &str)
 }
 
 /// Finds the Deployment / StatefulSet / DaemonSet that manages a pod.
-async fn owning_workload(client: &Client, ns: &str, pod: &str) -> AppResult<Workload> {
+pub(crate) async fn owning_workload(client: &Client, ns: &str, pod: &str) -> AppResult<Workload> {
     let pod = Api::<Pod>::namespaced(client.clone(), ns).get(pod).await?;
     let (kind, name) = controller_of(&pod.metadata).ok_or_else(|| {
         AppError::Invalid(
@@ -143,7 +143,7 @@ async fn owning_workload(client: &Client, ns: &str, pod: &str) -> AppResult<Work
     }
 }
 
-fn require_dev(namespace: &str) -> AppResult<()> {
+pub(crate) fn require_dev(namespace: &str) -> AppResult<()> {
     if is_dev_namespace(namespace) {
         Ok(())
     } else {
@@ -373,7 +373,7 @@ fn plan(container: &Container, changes: &[EnvChange]) -> AppResult<(Vec<Value>, 
     Ok((entries, secrets, config_maps))
 }
 
-async fn patch_workload(client: &Client, ns: &str, w: &Workload, body: &Value) -> AppResult<()> {
+pub(crate) async fn patch_workload(client: &Client, ns: &str, w: &Workload, body: &Value) -> AppResult<()> {
     let pp = PatchParams::default();
     let patch = Patch::Strategic(body);
     let res = match w.kind {

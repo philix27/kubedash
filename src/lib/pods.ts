@@ -147,3 +147,46 @@ export type PodAction = "restart" | "stop";
 
 export const podAction = ({ namespace, name }: PodRef, action: PodAction, force = false) =>
   invoke<{ replacedBy: string | null }>("pod_action", { namespace, name, action, force });
+
+// --- importing keys into a Secret (dev namespaces only) ----------------------
+
+export type ImportKeyStatus = "new" | "changed" | "unchanged";
+
+export interface SecretImportPreview {
+  secret: string;
+  /** Passed back on apply so a Secret changed meanwhile is not overwritten. */
+  resourceVersion: string | null;
+  immutable: boolean;
+  /** Pasted keys with how they compare to the Secret. Values are not returned. */
+  keys: { key: string; status: ImportKeyStatus; empty: boolean }[];
+  /** Keys only the Secret has. They are left alone. */
+  clusterOnly: string[];
+  /** The container loads every key of the Secret (`envFrom`). */
+  allKeysExposed: boolean;
+  workloadKind: EnvEditTarget["kind"];
+  workloadName: string;
+  /** Tool that appears to manage the Secret and may overwrite the import. */
+  managedBy: string | null;
+}
+
+export interface SecretImportResult {
+  secret: string;
+  added: number;
+  updated: number;
+  workloadKind: EnvEditTarget["kind"];
+  workloadName: string;
+  restarted: boolean;
+  /** The Secret was updated but the restart failed, with the reason. */
+  restartError: string | null;
+}
+
+/** Compares pasted JSON or `.env` text with a Secret the container uses. Writes nothing. */
+export const secretImportPreview = ({ namespace, name }: PodRef, container: string, secret: string, text: string) =>
+  invoke<SecretImportPreview>("secret_import_preview", { namespace, pod: name, container, secret, text });
+
+/** Merge-patches the chosen keys into the Secret, then optionally restarts the workload. */
+export const secretImportApply = (
+  { namespace, name }: PodRef,
+  container: string,
+  opts: { secret: string; text: string; keys: string[]; resourceVersion: string | null; restart: boolean },
+) => invoke<SecretImportResult>("secret_import_apply", { namespace, pod: name, container, ...opts });
