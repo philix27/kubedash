@@ -1,12 +1,13 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { ThemeProvider } from "next-themes";
 import App from "./App";
 import { Toaster } from "@/components/ui/sonner";
 import { installReloadShortcut } from "@/hooks/use-reload";
+import { initSettings } from "@/lib/settings";
 import "./index.css";
 
 installReloadShortcut();
+initSettings();
 
 // No browser context menu (Reload, Inspect Element, Back...) on the app's
 // surface. Text fields and selected text keep the native menu, so Cut / Copy /
@@ -21,9 +22,7 @@ document.addEventListener("contextmenu", (e) => {
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <ThemeProvider attribute="class" defaultTheme="dark" enableSystem={false}>
-      <App />
-      <Toaster position="bottom-right" richColors />
-    </ThemeProvider>
+    <App />
+    <Toaster position="bottom-right" richColors />
   </React.StrictMode>,
 );

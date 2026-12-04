@@ -687,7 +687,7 @@ function ContainerCard({
 
           <Section icon={SquareTerminal} title="Command">
             {command.length ? (
-              <pre className="max-h-32 overflow-auto rounded-md bg-black/40 p-2 font-mono text-xs break-all whitespace-pre-wrap">
+              <pre className="max-h-32 overflow-auto dark rounded-md bg-[#161618] p-2 font-mono text-foreground dark:bg-black/40 text-xs break-all whitespace-pre-wrap">
                 {command.join(" ")}
               </pre>
             ) : (

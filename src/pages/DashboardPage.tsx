@@ -29,6 +29,8 @@ import {
 } from "lucide-react";
 import type { Pod } from "kubernetes-types/core/v1";
 
+import { NamespaceSwitcher } from "@/components/namespace-switcher";
+import { SettingsMenu } from "@/components/settings-menu";
 import { TabBar, type TabBarItem } from "@/components/tab-bar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -39,13 +41,13 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { STATUS_COLORS } from "@/components/status";
 import { useConnection, type ConnectionState } from "@/hooks/use-connection";
 import { usePolling } from "@/hooks/use-polling";
 import { TabActiveContext } from "@/hooks/use-tab-active";
 import { listNamespaces, type ClusterInfo, type ResourceKind } from "@/lib/cluster";
+import { useSettings } from "@/lib/settings";
 import { errorMessage, setLastNamespace, type SshCredential } from "@/lib/credentials";
 import {
   closeDatabase,
@@ -271,6 +273,7 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
   }
 
   // --- Sidebar ------------------------------------------------------------
+  const { showDatabases } = useSettings();
   // Collapsible; the choice is remembered across sessions.
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem(SIDEBAR_KEY) === "1");
   useEffect(() => localStorage.setItem(SIDEBAR_KEY, collapsed ? "1" : "0"), [collapsed]);
@@ -318,7 +321,6 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
     }
 
     const setPod = (pod: PodRef | undefined) => setTabContent(tab.id, { kind: "view", view: c.view, pod });
-    const label = NAV_ITEMS.find((i) => i.id === c.view)?.label;
     return (
       <>
         {/* The list stays mounted under an open pod, so "back" returns to the
@@ -328,24 +330,6 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
           className={cn("flex min-h-0 flex-1 flex-col", c.pod && "invisible absolute inset-0")}
         >
           <TabActiveContext.Provider value={isActive && !c.pod}>
-          <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b px-6">
-            <h1 className="text-lg font-semibold">{label}</h1>
-            {c.view !== "overview" && (
-              <Select value={namespace} onValueChange={(v) => selectNamespace((v as string) ?? ALL)}>
-                <SelectTrigger className="w-56">
-                  <SelectValue>{(v: string) => (v === ALL ? "All namespaces" : v)}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={ALL}>All namespaces</SelectItem>
-                  {(namespaces.data ?? []).map((n) => (
-                    <SelectItem key={n} value={n}>
-                      {n}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          </header>
           <div key={c.view} className="flex-1 overflow-y-auto p-6">
             {c.view === "overview" ? (
               <OverviewView />
@@ -459,6 +443,7 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
               </div>
             ))}
 
+            {showDatabases && (
             <div className="space-y-0.5">
               <SectionTitle
                 collapsed={collapsed}
@@ -538,22 +523,19 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
                   </button>
                 ))}
             </div>
+            )}
           </nav>
 
-          <div className="border-t p-2">
-            {withTip(
-              collapsed,
-              "Disconnect",
-              <Button
-                variant="ghost"
-                className={cn("w-full", collapsed ? "justify-center px-0" : "justify-start")}
-                onClick={onDisconnect}
-                aria-label="Disconnect"
+          <div className={cn("flex gap-1 border-t p-2", collapsed ? "flex-col items-center" : "items-center")}>
+            <SettingsMenu />
+            <Tooltip>
+              <TooltipTrigger
+                render={<Button variant="ghost" size="icon" onClick={onDisconnect} aria-label="Disconnect" />}
               >
                 <LogOut />
-                {!collapsed && "Disconnect"}
-              </Button>,
-            )}
+              </TooltipTrigger>
+              <TooltipContent side={collapsed ? "right" : "top"}>Disconnect</TooltipContent>
+            </Tooltip>
           </div>
         </aside>
 
@@ -581,6 +563,14 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
           onSelect={setActiveId}
           onClose={closeTab}
           onNew={() => openTab({ kind: "view", view: "overview" })}
+          trailing={
+            <NamespaceSwitcher
+              value={ns ?? null}
+              namespaces={namespaces.data}
+              loading={namespaces.loading}
+              onSelect={(n) => selectNamespace(n ?? ALL)}
+            />
+          }
         />
 
         {/* Every tab stays mounted so it resumes where it was left; only the

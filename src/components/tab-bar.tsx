@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ComponentType } from "react";
+import { useEffect, useRef, type ComponentType, type ReactNode } from "react";
 import { Plus, X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
@@ -20,12 +20,15 @@ export function TabBar({
   onSelect,
   onClose,
   onNew,
+  trailing,
 }: {
   tabs: TabBarItem[];
   activeId: string;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onNew: () => void;
+  /** Shown at the far right, after the tabs. */
+  trailing?: ReactNode;
 }) {
   const strip = useRef<HTMLDivElement>(null);
 
@@ -110,6 +113,7 @@ export function TabBar({
       >
         <Plus className="size-4" />
       </button>
+      {trailing && <div className="ml-auto flex shrink-0 items-end pr-2 pl-3">{trailing}</div>}
     </div>
   );
 }

@@ -331,7 +331,7 @@ export function LogViewer({ lines, toolbar, status, emptyText = "No log output."
         <div
           ref={scroller}
           onScroll={onScroll}
-          className="relative min-h-0 flex-1 overflow-auto bg-[#0c0c0e] font-mono text-xs leading-5"
+          className="dark relative min-h-0 flex-1 overflow-auto bg-[#0c0c0e] font-mono text-xs leading-5 text-foreground"
         >
           {visible.length === 0 ? (
             <p className="p-4 font-sans text-sm text-muted-foreground">

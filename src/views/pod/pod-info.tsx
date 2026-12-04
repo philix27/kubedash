@@ -385,7 +385,7 @@ export function ManifestTab({ pod }: { pod: Pod }) {
       <CardContent>
         <pre
           ref={pre}
-          className="max-h-[calc(100vh-18rem)] overflow-auto rounded-lg border bg-black/40 p-3 font-mono text-xs leading-5"
+          className="max-h-[calc(100vh-18rem)] overflow-auto dark rounded-lg border bg-[#161618] p-3 font-mono text-xs leading-5 text-foreground dark:bg-black/40"
         >
           {content}
         </pre>
