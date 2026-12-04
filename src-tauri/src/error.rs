@@ -40,8 +40,14 @@ pub enum AppError {
     #[error("Kubernetes: {0}")]
     Kube(String),
 
+    #[error("Database: {0}")]
+    Database(String),
+
     #[error("Not connected to a cluster")]
     NotConnected,
+
+    #[error("{0}")]
+    Forbidden(String),
 
     #[error("{0}")]
     Other(String),
@@ -58,7 +64,9 @@ impl AppError {
             AppError::UnknownHostKey { .. } => "unknown_host_key",
             AppError::HostKeyChanged { .. } => "host_key_changed",
             AppError::Kube(_) => "kube",
+            AppError::Database(_) => "database",
             AppError::NotConnected => "not_connected",
+            AppError::Forbidden(_) => "forbidden",
             AppError::Other(_) => "other",
         }
     }
@@ -89,6 +97,18 @@ impl From<russh::Error> for AppError {
 impl From<kube::Error> for AppError {
     fn from(e: kube::Error) -> Self {
         AppError::Kube(e.to_string())
+    }
+}
+
+impl From<sqlx::Error> for AppError {
+    fn from(e: sqlx::Error) -> Self {
+        match e {
+            sqlx::Error::Database(db) => AppError::Database(db.message().to_string()),
+            sqlx::Error::PoolTimedOut => AppError::Database(
+                "timed out connecting. Check the host, port or socket as seen from the SSH host.".into(),
+            ),
+            e => AppError::Database(e.to_string()),
+        }
     }
 }
 

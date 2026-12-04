@@ -163,3 +163,24 @@ export async function withHostKeyTrust<T>(
     return await attempt(err.fingerprint);
   }
 }
+
+/** Kubernetes CPU quantity → cores ("250m" → 0.25). */
+export function parseCpu(q?: string): number | null {
+  if (!q) return null;
+  const m = /^([0-9.e+-]+)([num]?)$/.exec(q.trim());
+  if (!m) return null;
+  const scale = { n: 1e-9, u: 1e-6, m: 1e-3, "": 1 }[m[2] as "n" | "u" | "m" | ""];
+  return Number(m[1]) * scale;
+}
+
+/** Kubernetes memory quantity → bytes ("128Mi" → 134217728). */
+export function parseMemory(q?: string): number | null {
+  if (!q) return null;
+  const m = /^([0-9.e+-]+)(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E|m)?$/.exec(q.trim());
+  if (!m) return null;
+  const scale: Record<string, number> = {
+    Ki: 2 ** 10, Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40, Pi: 2 ** 50, Ei: 2 ** 60,
+    k: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15, E: 1e18, m: 1e-3,
+  };
+  return Number(m[1]) * (m[2] ? scale[m[2]] : 1);
+}

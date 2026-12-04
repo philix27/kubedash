@@ -2,7 +2,8 @@
 //!
 //! Secrets live in the OS credential store (the macOS Keychain), never in
 //! SQLite. Each secret is one Keychain item: service = the app identifier,
-//! account = `ssh-credential:<id>:<kind>`.
+//! account = `ssh-credential:<id>:<kind>`, or `db-connection:<id>:password`
+//! for database passwords (the id is then the database connection's id).
 
 use crate::error::{AppError, AppResult};
 
@@ -12,6 +13,8 @@ const SERVICE: &str = "com.kubedaash.app";
 pub enum SecretKind {
     Password,
     Passphrase,
+    /// Password of a saved database connection.
+    DbPassword,
 }
 
 impl SecretKind {
@@ -19,12 +22,16 @@ impl SecretKind {
         match self {
             SecretKind::Password => "password",
             SecretKind::Passphrase => "passphrase",
+            SecretKind::DbPassword => "password",
         }
     }
 }
 
 fn account(credential_id: i64, kind: SecretKind) -> String {
-    format!("ssh-credential:{credential_id}:{}", kind.as_str())
+    match kind {
+        SecretKind::DbPassword => format!("db-connection:{credential_id}:{}", kind.as_str()),
+        _ => format!("ssh-credential:{credential_id}:{}", kind.as_str()),
+    }
 }
 
 pub trait SecretStore: Send + Sync {

@@ -37,6 +37,29 @@ const MIGRATIONS: &[&str] = &[
         has_password   = (password   IS NOT NULL AND password   != ''),
         has_passphrase = (passphrase IS NOT NULL AND passphrase != '');
     "#,
+    // v3: namespace last selected on the dashboard (NULL = all namespaces).
+    r#"
+    ALTER TABLE ssh_credentials ADD COLUMN last_namespace TEXT;
+    "#,
+    // v4: databases reached from an SSH host. Passwords are in the Keychain.
+    r#"
+    CREATE TABLE db_connections (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        credential_id INTEGER NOT NULL REFERENCES ssh_credentials(id) ON DELETE CASCADE,
+        name          TEXT    NOT NULL,
+        engine        TEXT    NOT NULL CHECK (engine IN ('postgres', 'mysql')),
+        host          TEXT,
+        port          INTEGER NOT NULL,
+        socket_path   TEXT,
+        username      TEXT    NOT NULL,
+        database      TEXT,
+        has_password  INTEGER NOT NULL DEFAULT 0,
+        created_at    TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at    TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_used_at  TEXT
+    );
+    CREATE INDEX db_connections_credential ON db_connections(credential_id);
+    "#,
 ];
 
 /// Opens (creating if needed) the database file at `path` and applies any

@@ -248,7 +248,7 @@ export function LoginPage({ onConnect }: LoginPageProps) {
   }
 
   return (
-    <main className="flex min-h-screen bg-background text-foreground">
+    <main className="flex h-screen bg-background text-foreground">
       {/* Saved connections */}
       <aside className="flex w-80 shrink-0 flex-col border-r bg-muted/20">
         <div className="flex items-center justify-between p-4">
@@ -326,7 +326,7 @@ export function LoginPage({ onConnect }: LoginPageProps) {
       </aside>
 
       {/* Connection form */}
-      <section className="flex flex-1 flex-col items-center justify-center gap-4 p-8">
+      <section className="flex flex-1 flex-col items-center justify-center-safe gap-4 overflow-y-auto p-8">
         {!isTauri() && (
           <p className="w-full max-w-lg rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
             You're viewing this in a browser. Saving credentials and the file

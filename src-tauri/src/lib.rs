@@ -1,7 +1,10 @@
 mod cluster;
 mod credentials;
+mod database;
 mod db;
+mod envedit;
 mod error;
+mod pods;
 mod secrets;
 mod ssh;
 
@@ -26,6 +29,8 @@ pub fn run() {
             app.manage(db::Db(Mutex::new(conn)));
             app.manage(secrets::Secrets(Box::new(store)));
             app.manage(cluster::ClusterState::default());
+            app.manage(pods::LogStreams::default());
+            app.manage(database::DbSessions::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -33,11 +38,31 @@ pub fn run() {
             credentials::save_ssh_credential,
             credentials::delete_ssh_credential,
             credentials::touch_ssh_credential,
+            credentials::set_last_namespace,
             cluster::connect_cluster,
             cluster::test_connection,
             cluster::disconnect_cluster,
             cluster::cluster_overview,
             cluster::list_resources,
+            pods::get_pod,
+            pods::pod_events,
+            pods::pod_metrics,
+            pods::pod_logs,
+            pods::start_log_stream,
+            pods::stop_log_stream,
+            pods::reveal_container_secrets,
+            pods::pod_action,
+            envedit::env_edit_target,
+            envedit::update_container_env,
+            database::list_db_connections,
+            database::save_db_connection,
+            database::delete_db_connection,
+            database::test_db_connection,
+            database::open_database,
+            database::close_database,
+            database::list_db_tables,
+            database::db_table_columns,
+            database::db_table_preview,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

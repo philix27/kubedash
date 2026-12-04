@@ -55,6 +55,8 @@ pub struct SshCredential {
     pub created_at: String,
     pub updated_at: String,
     pub last_used_at: Option<String>,
+    /// Namespace last selected on the dashboard; None = all namespaces.
+    pub last_namespace: Option<String>,
 }
 
 /// Payload for creating (`id: None`) or updating a credential.
@@ -76,7 +78,7 @@ pub struct SshCredentialInput {
 }
 
 const SELECT_COLUMNS: &str = "id, name, host, port, username, auth_method, key_path,
-     has_password, has_passphrase, created_at, updated_at, last_used_at";
+     has_password, has_passphrase, created_at, updated_at, last_used_at, last_namespace";
 
 fn from_row(row: &Row) -> rusqlite::Result<SshCredential> {
     let method: String = row.get(5)?;
@@ -93,6 +95,7 @@ fn from_row(row: &Row) -> rusqlite::Result<SshCredential> {
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
         last_used_at: row.get(11)?,
+        last_namespace: row.get(12)?,
     })
 }
 
@@ -272,6 +275,9 @@ fn delete(conn: &Connection, store: &dyn SecretStore, id: i64) -> AppResult<()> 
     // retry instead of leaving orphaned Keychain items behind.
     store.delete(id, SecretKind::Password)?;
     store.delete(id, SecretKind::Passphrase)?;
+    // Its database connections go with it (ON DELETE CASCADE): drop their
+    // Keychain passwords too.
+    crate::database::delete_passwords_for_credential(conn, store, id)?;
     conn.execute("DELETE FROM ssh_credentials WHERE id = ?1", [id])?;
     Ok(())
 }
@@ -424,6 +430,26 @@ pub fn touch_ssh_credential(db: State<'_, Db>, id: i64) -> AppResult<SshCredenti
     get_by_id(&conn, id)
 }
 
+fn store_last_namespace(conn: &Connection, id: i64, namespace: Option<String>) -> AppResult<()> {
+    let namespace = namespace.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let n = conn.execute(
+        "UPDATE ssh_credentials SET last_namespace = ?1 WHERE id = ?2",
+        params![namespace, id],
+    )?;
+    if n == 0 {
+        return Err(AppError::NotFound(format!("credential {id}")));
+    }
+    Ok(())
+}
+
+/// Remembers the dashboard's namespace for this connection, so the next
+/// login starts there. `None` means all namespaces.
+#[tauri::command]
+pub fn set_last_namespace(db: State<'_, Db>, id: i64, namespace: Option<String>) -> AppResult<()> {
+    let conn = lock(&db)?;
+    store_last_namespace(&conn, id, namespace)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +556,24 @@ mod tests {
         assert!(save(&mut c, &s, i).is_err());
 
         std::fs::remove_file(&key).ok();
+    }
+
+    #[test]
+    fn remembers_last_namespace() {
+        let mut c = conn();
+        let s = MemoryStore::default();
+        let mut i = input(AuthMethod::Password);
+        i.password = Some("pw".into());
+        let saved = save(&mut c, &s, i).unwrap();
+        assert_eq!(saved.last_namespace, None, "defaults to all namespaces");
+
+        store_last_namespace(&c, saved.id, Some("payments-dev".into())).unwrap();
+        assert_eq!(get_by_id(&c, saved.id).unwrap().last_namespace.as_deref(), Some("payments-dev"));
+
+        store_last_namespace(&c, saved.id, None).unwrap();
+        assert_eq!(get_by_id(&c, saved.id).unwrap().last_namespace, None);
+
+        assert!(store_last_namespace(&c, 9999, None).is_err());
     }
 
     #[test]

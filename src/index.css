@@ -127,4 +127,23 @@
   html {
     @apply font-sans;
     }
+  /* Desktop app, not a web page: no rubber-band bounce or swipe navigation
+     when scrolling past an edge, on the page or any inner scroller. */
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  * {
+    overscroll-behavior: none;
+  }
+  /* Images, icons and links can't be dragged out of the window. */
+  img,
+  svg,
+  a {
+    -webkit-user-drag: none;
+    user-select: none;
+  }
 }

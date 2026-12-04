@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use base64::Engine;
+use chrono::{DateTime, TimeDelta, Utc};
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
     batch::v1::{CronJob, Job},
@@ -13,7 +14,7 @@ use k8s_openapi::api::{
 };
 use kube::{
     api::{Api, ListParams},
-    config::{KubeConfigOptions, Kubeconfig},
+    config::{ExecConfig, KubeConfigOptions, Kubeconfig},
     Client, Config, Resource, ResourceExt,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -26,7 +27,7 @@ use crate::{
     db::Db,
     error::{AppError, AppResult},
     secrets::Secrets,
-    ssh::{SshSession, SshTarget},
+    ssh::{shell_quote, SshSession, SshTarget},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +48,19 @@ struct Session {
     info: ClusterInfo,
     ssh: SshSession,
     tunnel: JoinHandle<()>,
+    /// Set when the kubeconfig gets its token from a credential plugin
+    /// (e.g. `aws eks get-token`): the plugin runs on the remote host and the
+    /// client is rebuilt with a fresh token before the old one expires.
+    exec_auth: Option<ExecAuth>,
+}
+
+struct ExecAuth {
+    /// Kubeconfig pointing at the tunnel, without the `exec` section.
+    kubeconfig: Kubeconfig,
+    user: String,
+    exec: ExecConfig,
+    /// When to fetch a new token.
+    refresh_at: DateTime<Utc>,
 }
 
 /// The active cluster connection, if any.
@@ -54,13 +68,24 @@ struct Session {
 pub struct ClusterState(Mutex<Option<Session>>);
 
 impl ClusterState {
-    async fn client(&self) -> AppResult<Client> {
-        self.0
-            .lock()
-            .await
-            .as_ref()
-            .map(|s| s.client.clone())
-            .ok_or(AppError::NotConnected)
+    pub(crate) async fn client(&self) -> AppResult<Client> {
+        let mut guard = self.0.lock().await;
+        let session = guard.as_mut().ok_or(AppError::NotConnected)?;
+        if let Some(auth) = session.exec_auth.as_mut() {
+            if Utc::now() >= auth.refresh_at {
+                let (kubeconfig, refresh_at) =
+                    with_exec_credential(&session.ssh, &auth.kubeconfig, &auth.user, &auth.exec).await?;
+                session.client = build_client(kubeconfig).await?;
+                auth.refresh_at = refresh_at;
+            }
+        }
+        Ok(session.client.clone())
+    }
+
+    /// The SSH session of the active connection, for other tunnels.
+    pub(crate) async fn ssh(&self) -> AppResult<SshSession> {
+        let guard = self.0.lock().await;
+        Ok(guard.as_ref().ok_or(AppError::NotConnected)?.ssh.clone())
     }
 
     async fn close(&self) {
@@ -84,18 +109,18 @@ done
 exit 3'"##;
 
 async fn fetch_kubeconfig(ssh: &SshSession) -> AppResult<(String, Kubeconfig)> {
-    let (out, status) = ssh
+    let out = ssh
         .exec(FIND_KUBECONFIG)
         .await
         .map_err(|e| AppError::Kube(format!("could not look for a kubeconfig: {e}")))?;
-    if status != 0 {
+    if out.status != 0 {
         return Err(AppError::Kube(
             "no readable kubeconfig on the remote host (looked in $KUBECONFIG, ~/.kube/config, \
              /etc/rancher/k3s/k3s.yaml and /etc/kubernetes/admin.conf, also with passwordless sudo)"
                 .into(),
         ));
     }
-    let text = String::from_utf8_lossy(&out);
+    let text = String::from_utf8_lossy(&out.stdout);
     let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
     let path = first.strip_prefix("#kubedaash:").unwrap_or("unknown").to_string();
     let config = Kubeconfig::from_yaml(rest)
@@ -136,6 +161,101 @@ fn split_server(server: &str) -> AppResult<(String, u16, String)> {
     Ok((host, port, path))
 }
 
+async fn build_client(kubeconfig: Kubeconfig) -> AppResult<Client> {
+    let config = Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
+        .await
+        .map_err(|e| AppError::Kube(format!("invalid kubeconfig: {e}")))?;
+    Ok(Client::try_from(config)?)
+}
+
+/// Builds the shell command for a kubeconfig credential plugin, run through a
+/// login shell so the remote user's PATH and AWS_PROFILE etc. apply.
+fn exec_plugin_command(exec: &ExecConfig) -> AppResult<String> {
+    let command = exec
+        .command
+        .as_deref()
+        .ok_or_else(|| AppError::Kube("kubeconfig exec section has no command".into()))?;
+    let api_version = exec
+        .api_version
+        .clone()
+        .unwrap_or_else(|| "client.authentication.k8s.io/v1beta1".into());
+    let exec_info = serde_json::json!({
+        "apiVersion": api_version,
+        "kind": "ExecCredential",
+        "spec": { "interactive": false },
+    });
+
+    let mut parts = vec![format!("KUBERNETES_EXEC_INFO={}", shell_quote(&exec_info.to_string()))];
+    for var in exec.env.iter().flatten() {
+        if let (Some(name), Some(value)) = (var.get("name"), var.get("value")) {
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                parts.push(format!("{name}={}", shell_quote(value)));
+            }
+        }
+    }
+    parts.push(shell_quote(command));
+    parts.extend(exec.args.iter().flatten().map(|a| shell_quote(a)));
+    // `exec` keeps the plugin's exit status; stdin closed so it can't prompt.
+    Ok(format!("sh -lc {} </dev/null", shell_quote(&format!("exec env {}", parts.join(" ")))))
+}
+
+/// Runs the credential plugin on the remote host and returns a copy of
+/// `base` whose `user` carries the resulting token / client certificate,
+/// plus when to refresh it.
+async fn with_exec_credential(
+    ssh: &SshSession,
+    base: &Kubeconfig,
+    user: &str,
+    exec: &ExecConfig,
+) -> AppResult<(Kubeconfig, DateTime<Utc>)> {
+    let command = exec_plugin_command(exec)?;
+    let program = exec.command.clone().unwrap_or_default();
+    let out = ssh
+        .exec(&command)
+        .await
+        .map_err(|e| AppError::Kube(format!("could not run {program} on the remote host: {e}")))?;
+    if out.status != 0 {
+        let stderr = out.stderr_text();
+        return Err(AppError::Kube(format!(
+            "the kubeconfig's credential command `{program}` failed on the remote host (exit {}){}",
+            out.status,
+            if stderr.is_empty() { String::new() } else { format!(": {stderr}") },
+        )));
+    }
+    let credential: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+        AppError::Kube(format!("`{program}` did not print an ExecCredential: {e}"))
+    })?;
+    let status = &credential["status"];
+
+    let mut kubeconfig = base.clone();
+    let auth = kubeconfig
+        .auth_infos
+        .iter_mut()
+        .find(|a| a.name == user)
+        .and_then(|a| a.auth_info.as_mut())
+        .ok_or_else(|| AppError::Kube(format!("user {user} not found in kubeconfig")))?;
+    if let Some(token) = status["token"].as_str() {
+        auth.token = Some(token.to_string().into());
+    } else if let (Some(cert), Some(key)) = (
+        status["clientCertificateData"].as_str(),
+        status["clientKeyData"].as_str(),
+    ) {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        auth.client_certificate_data = Some(b64.encode(cert));
+        auth.client_key_data = Some(b64.encode(key).into());
+    } else {
+        return Err(AppError::Kube(format!("`{program}` returned no token or client certificate")));
+    }
+
+    // Refresh a minute before expiry; without an expiry, every 10 minutes.
+    let refresh_at = status["expirationTimestamp"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc) - TimeDelta::seconds(60))
+        .unwrap_or_else(|| Utc::now() + TimeDelta::minutes(10));
+    Ok((kubeconfig, refresh_at))
+}
+
 async fn open_session(target: SshTarget, credential_id: i64) -> AppResult<Session> {
     let ssh = SshSession::connect(target).await?;
 
@@ -162,11 +282,8 @@ async fn open_session(target: SshTarget, credential_id: i64) -> AppResult<Sessio
         .clone()
         .ok_or_else(|| AppError::Kube("kubeconfig cluster has no server URL".into()))?;
     let (api_host, api_port, api_path) = split_server(&server)?;
-    let (local_port, tunnel) = ssh.forward_local_port(api_host.clone(), api_port).await?;
-    let scheme = if server.starts_with("http://") { "http" } else { "https" };
-    cluster.server = Some(format!("{scheme}://127.0.0.1:{local_port}{api_path}"));
     if cluster.tls_server_name.is_none() {
-        cluster.tls_server_name = Some(api_host);
+        cluster.tls_server_name = Some(api_host.clone());
     }
     // Certificate files referenced by path live on the remote host.
     if let Some(ca) = cluster.certificate_authority.take() {
@@ -197,19 +314,52 @@ async fn open_session(target: SshTarget, credential_id: i64) -> AppResult<Sessio
         }
     }
 
-    let config = Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
-        .await
-        .map_err(|e| AppError::Kube(format!("invalid kubeconfig: {e}")))?;
-    let client = Client::try_from(config)?;
+    // Credential plugins (e.g. `aws eks get-token`) must run on the remote
+    // host, where they are installed and configured, not on this machine.
+    let exec_user = context.user.clone().and_then(|user| {
+        let auth = kubeconfig
+            .auth_infos
+            .iter_mut()
+            .find(|a| a.name == user)
+            .and_then(|a| a.auth_info.as_mut())?;
+        auth.exec.take().map(|exec| (user, exec))
+    });
 
-    let version = match client.apiserver_version().await {
-        Ok(v) => v.git_version,
+    // Open the tunnel last, so every early error above leaves nothing running.
+    let (local_port, tunnel) = ssh.forward_local_port(api_host, api_port).await?;
+    let scheme = if server.starts_with("http://") { "http" } else { "https" };
+    if let Some(cluster) = kubeconfig
+        .clusters
+        .iter_mut()
+        .find(|c| c.name == context.cluster)
+        .and_then(|c| c.cluster.as_mut())
+    {
+        cluster.server = Some(format!("{scheme}://127.0.0.1:{local_port}{api_path}"));
+    }
+
+    let connected = async {
+        let (client, exec_auth) = match exec_user {
+            Some((user, exec)) => {
+                let (with_token, refresh_at) = with_exec_credential(&ssh, &kubeconfig, &user, &exec).await?;
+                let client = build_client(with_token).await?;
+                let auth = ExecAuth { kubeconfig, user, exec, refresh_at };
+                (client, Some(auth))
+            }
+            None => (build_client(kubeconfig).await?, None),
+        };
+        let version = client.apiserver_version().await.map_err(|e| {
+            AppError::Kube(format!("SSH connected, but the API server at {server} did not respond: {e}"))
+        })?;
+        Ok::<_, AppError>((client, exec_auth, version.git_version))
+    }
+    .await;
+
+    let (client, exec_auth, version) = match connected {
+        Ok(v) => v,
         Err(e) => {
             tunnel.abort();
             ssh.disconnect().await;
-            return Err(AppError::Kube(format!(
-                "SSH connected, but the API server at {server} did not respond: {e}"
-            )));
+            return Err(e);
         }
     };
 
@@ -226,6 +376,7 @@ async fn open_session(target: SshTarget, credential_id: i64) -> AppResult<Sessio
         info,
         ssh,
         tunnel,
+        exec_auth,
     })
 }
 
@@ -237,6 +388,7 @@ pub async fn connect_cluster(
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
     cluster: State<'_, ClusterState>,
+    databases: State<'_, crate::database::DbSessions>,
     credential_id: i64,
     trust_fingerprint: Option<String>,
 ) -> AppResult<ClusterInfo> {
@@ -246,6 +398,8 @@ pub async fn connect_cluster(
     };
     let (password, passphrase) = credentials::load_secrets(secrets.0.as_ref(), credential_id)?;
 
+    // Database tunnels ride on the old SSH session.
+    databases.close_all().await;
     cluster.close().await;
     let session = open_session(
         SshTarget {
@@ -330,7 +484,13 @@ pub async fn test_connection(
 }
 
 #[tauri::command]
-pub async fn disconnect_cluster(cluster: State<'_, ClusterState>) -> AppResult<()> {
+pub async fn disconnect_cluster(
+    cluster: State<'_, ClusterState>,
+    streams: State<'_, crate::pods::LogStreams>,
+    databases: State<'_, crate::database::DbSessions>,
+) -> AppResult<()> {
+    crate::pods::stop_all(&streams).await;
+    databases.close_all().await;
     cluster.close().await;
     Ok(())
 }
@@ -709,3 +869,26 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+
+    #[test]
+    fn builds_remote_exec_plugin_command() {
+        let exec: ExecConfig = serde_json::from_value(serde_json::json!({
+            "apiVersion": "client.authentication.k8s.io/v1beta1",
+            "command": "aws",
+            "args": ["--region", "us-east-1", "eks", "get-token", "--cluster-name", "it's-prod"],
+            "env": [{ "name": "AWS_PROFILE", "value": "prod" }, { "name": "BAD;NAME", "value": "x" }],
+        }))
+        .unwrap();
+        let cmd = exec_plugin_command(&exec).unwrap();
+        assert!(cmd.starts_with("sh -lc "));
+        assert!(cmd.ends_with(" </dev/null"));
+        assert!(cmd.contains("AWS_PROFILE="));
+        assert!(!cmd.contains("BAD;NAME"), "unsafe env names are dropped");
+        assert!(cmd.contains("get-token"));
+    }
+}
+

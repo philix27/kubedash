@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type { ObjectMeta } from "kubernetes-types/meta/v1";
 import { ArrowDown, ArrowUp, Search } from "lucide-react";
 
@@ -32,7 +32,19 @@ const namespaceColumn: Column<Obj> = {
   sortValue: (i) => i.metadata?.namespace ?? "",
 };
 
-export function ResourceView({ kind, namespace }: { kind: ResourceKind; namespace?: string }) {
+export function ResourceView({
+  kind,
+  namespace,
+  onSelect,
+  rowActions,
+}: {
+  kind: ResourceKind;
+  namespace?: string;
+  /** When set, rows are clickable and open the item. */
+  onSelect?: (item: Obj) => void;
+  /** Per-row actions (e.g. a ⋯ menu), shown in a last column. */
+  rowActions?: (item: Obj) => ReactNode;
+}) {
   const def = RESOURCE_DEFS[kind];
   const { data, error } = usePolling(() => listResources<Obj>(kind, namespace), [kind, namespace]);
   const [query, setQuery] = useState("");
@@ -116,16 +128,30 @@ export function ResourceView({ kind, namespace }: { kind: ResourceKind; namespac
                     )}
                   </TableHead>
                 ))}
+                {rowActions && <TableHead className="w-12" aria-label="Actions" />}
               </TableRow>
             </TableHeader>
             <TableBody>
               {rows.map((item) => (
-                <TableRow key={item.metadata?.uid ?? `${item.metadata?.namespace}/${item.metadata?.name}`}>
+                <TableRow
+                  key={item.metadata?.uid ?? `${item.metadata?.namespace}/${item.metadata?.name}`}
+                  className={onSelect ? "cursor-pointer" : undefined}
+                  onClick={onSelect ? () => onSelect(item) : undefined}
+                  tabIndex={onSelect ? 0 : undefined}
+                  onKeyDown={
+                    onSelect
+                      ? (e) => {
+                          if (e.key === "Enter") onSelect(item);
+                        }
+                      : undefined
+                  }
+                >
                   {columns.map((c) => (
                     <TableCell key={c.header} className="align-top whitespace-normal">
                       {c.cell(item)}
                     </TableCell>
                   ))}
+                  {rowActions && <TableCell className="py-1 text-right align-top">{rowActions(item)}</TableCell>}
                 </TableRow>
               ))}
             </TableBody>

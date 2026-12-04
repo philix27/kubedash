@@ -16,6 +16,8 @@ export interface SshCredential {
   createdAt: string;
   updatedAt: string;
   lastUsedAt: string | null;
+  /** Namespace last selected on the dashboard; null = all namespaces. */
+  lastNamespace: string | null;
 }
 
 export interface SshCredentialInput {
@@ -41,6 +43,10 @@ export const saveSshCredential = (input: SshCredentialInput) =>
 
 export const deleteSshCredential = (id: number) =>
   invoke<void>("delete_ssh_credential", { id });
+
+/** Remembers the dashboard namespace for a connection (null = all). */
+export const setLastNamespace = (id: number, namespace: string | null) =>
+  invoke<void>("set_last_namespace", { id, namespace });
 
 export const touchSshCredential = (id: number) =>
   invoke<SshCredential>("touch_ssh_credential", { id });

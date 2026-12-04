@@ -97,6 +97,29 @@ impl client::Handler for Handler {
     }
 }
 
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: u32,
+}
+
+impl ExecOutput {
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).trim().to_string()
+    }
+}
+
+/// Where a forwarded local port leads, as seen from the SSH host.
+#[derive(Debug, Clone)]
+pub enum ForwardTo {
+    Tcp { host: String, port: u16 },
+    /// A Unix domain socket on the SSH host (needs `AllowStreamLocalForwarding`,
+    /// which OpenSSH enables by default).
+    Socket(String),
+}
+
+/// Cheap to clone: clones share one SSH connection.
+#[derive(Clone)]
 pub struct SshSession {
     handle: Arc<client::Handle<Handler>>,
 }
@@ -170,20 +193,25 @@ impl SshSession {
         })
     }
 
-    /// Runs `command` on the remote host. Returns (stdout, exit status).
-    pub async fn exec(&self, command: &str) -> AppResult<(Vec<u8>, u32)> {
+    /// Runs `command` on the remote host and collects its output.
+    pub async fn exec(&self, command: &str) -> AppResult<ExecOutput> {
         let mut channel = self.handle.channel_open_session().await?;
         channel.exec(true, command).await?;
-        let mut stdout = Vec::new();
-        let mut status = None;
+        let mut out = ExecOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            status: 255,
+        };
         while let Some(msg) = channel.wait().await {
             match msg {
-                ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
-                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                ChannelMsg::Data { ref data } => out.stdout.extend_from_slice(data),
+                // ext = 1 is stderr
+                ChannelMsg::ExtendedData { ref data, ext: 1 } => out.stderr.extend_from_slice(data),
+                ChannelMsg::ExitStatus { exit_status } => out.status = exit_status,
                 _ => {}
             }
         }
-        Ok((stdout, status.unwrap_or(255)))
+        Ok(out)
     }
 
     /// Reads a file on the remote host.
@@ -192,11 +220,14 @@ impl SshSession {
             Some(rest) => format!("\"$HOME\"/{}", shell_quote(rest)),
             None => shell_quote(path),
         };
-        let (out, status) = self.exec(&format!("cat -- {quoted}")).await?;
-        if status != 0 {
-            return Err(AppError::Ssh(format!("could not read {path} on the remote host")));
+        let out = self.exec(&format!("cat -- {quoted}")).await?;
+        if out.status != 0 {
+            return Err(AppError::Ssh(format!(
+                "could not read {path} on the remote host: {}",
+                out.stderr_text()
+            )));
         }
-        Ok(out)
+        Ok(out.stdout)
     }
 
     /// Listens on 127.0.0.1:<random port> and forwards every connection
@@ -206,6 +237,16 @@ impl SshSession {
         remote_host: String,
         remote_port: u16,
     ) -> AppResult<(u16, JoinHandle<()>)> {
+        self.forward_local(ForwardTo::Tcp {
+            host: remote_host,
+            port: remote_port,
+        })
+        .await
+    }
+
+    /// Listens on 127.0.0.1:<random port> and forwards every connection
+    /// through SSH to `to`.
+    pub async fn forward_local(&self, to: ForwardTo) -> AppResult<(u16, JoinHandle<()>)> {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let local_port = listener.local_addr()?.port();
         let handle = self.handle.clone();
@@ -213,16 +254,21 @@ impl SshSession {
         let task = tokio::spawn(async move {
             while let Ok((mut socket, peer)) = listener.accept().await {
                 let handle = handle.clone();
-                let host = remote_host.clone();
+                let to = to.clone();
                 tokio::spawn(async move {
-                    let channel = handle
-                        .channel_open_direct_tcpip(
-                            host,
-                            remote_port as u32,
-                            peer.ip().to_string(),
-                            peer.port() as u32,
-                        )
-                        .await;
+                    let channel = match to {
+                        ForwardTo::Tcp { host, port } => {
+                            handle
+                                .channel_open_direct_tcpip(
+                                    host,
+                                    port as u32,
+                                    peer.ip().to_string(),
+                                    peer.port() as u32,
+                                )
+                                .await
+                        }
+                        ForwardTo::Socket(path) => handle.channel_open_direct_streamlocal(path).await,
+                    };
                     match channel {
                         Ok(channel) => {
                             let mut stream = channel.into_stream();
