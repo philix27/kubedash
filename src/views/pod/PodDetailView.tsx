@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowLeft, Boxes, CalendarClock, FileCode2, FileText, Info, Radio, Variable } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 
 import { StatusLabel } from "@/components/status";
 import { Button } from "@/components/ui/button";
@@ -80,21 +80,20 @@ export function PodDetailView({
           <TabsList variant="line" className="h-auto w-full justify-start gap-1 rounded-none border-b p-0">
             {(
               [
-                ["overview", "Overview", Info],
-                ["containers", `Containers (${containers + (pod.spec?.initContainers?.length ?? 0)})`, Boxes],
-                ["env", "Environment", Variable],
-                ["live", "Live logs", Radio],
-                ["logs", "Container logs", FileText],
-                ["events", "Events", CalendarClock],
-                ["yaml", "YAML", FileCode2],
+                ["overview", "Overview"],
+                ["containers", `Containers (${containers + (pod.spec?.initContainers?.length ?? 0)})`],
+                ["env", "Environment"],
+                ["live", "Live logs"],
+                ["logs", "Container logs"],
+                ["events", "Events"],
+                ["yaml", "YAML"],
               ] as const
-            ).map(([id, label, Icon]) => (
+            ).map(([id, label]) => (
               <TabsTrigger
                 key={id}
                 value={id}
                 className="flex-none rounded-none px-3 py-2 group-data-horizontal/tabs:after:bottom-[-1px] hover:bg-muted/40"
               >
-                <Icon />
                 {label}
               </TabsTrigger>
             ))}

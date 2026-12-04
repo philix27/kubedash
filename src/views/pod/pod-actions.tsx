@@ -22,6 +22,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Label } from "@/components/ui/label";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorMessage } from "@/lib/credentials";
 import { isDevNamespace, podAction, type PodAction } from "@/lib/pods";
 
@@ -84,6 +85,8 @@ export function PodActions({
       ? undefined
       : "No controller: it would not come back. Use Stop.";
 
+  const stopLabel = terminating ? "Force stop pod" : "Stop pod";
+
   return (
     // React events bubble through portals too: keep clicks in the menu and
     // dialog from reaching the table row (which would open the pod).
@@ -109,12 +112,29 @@ export function PodActions({
         </div>
       ) : (
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" disabled={!canRestart} onClick={() => open("restart")} title={restartHint}>
-            <RotateCw /> Restart
-          </Button>
-          <Button variant="destructive" size="sm" onClick={() => open("stop")}>
-            <Square /> {terminating ? "Force stop" : "Stop"}
-          </Button>
+          {/* The trigger is a span so the tooltip also shows on a disabled button. */}
+          <Tooltip>
+            <TooltipTrigger render={<span className="inline-flex" />}>
+              <Button
+                variant="outline"
+                size="icon-sm"
+                disabled={!canRestart}
+                onClick={() => open("restart")}
+                aria-label="Restart pod"
+              >
+                <RotateCw />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{restartHint ?? "Restart pod"}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger render={<span className="inline-flex" />}>
+              <Button variant="destructive" size="icon-sm" onClick={() => open("stop")} aria-label={stopLabel}>
+                <Square />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{stopLabel}</TooltipContent>
+          </Tooltip>
         </div>
       )}
 
