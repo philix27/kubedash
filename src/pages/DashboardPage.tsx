@@ -19,6 +19,7 @@ import {
   Network,
   Pencil,
   Plus,
+  RefreshCw,
   Server,
   Shield,
   Share2,
@@ -40,6 +41,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { STATUS_COLORS } from "@/components/status";
+import { useConnection, type ConnectionState } from "@/hooks/use-connection";
 import { usePolling } from "@/hooks/use-polling";
 import { TabActiveContext } from "@/hooks/use-tab-active";
 import { listNamespaces, type ClusterInfo, type ResourceKind } from "@/lib/cluster";
@@ -130,6 +133,22 @@ function withTip(collapsed: boolean, label: string, element: ReactElement) {
   );
 }
 
+const CONNECTION: Record<ConnectionState, { label: string; color: string }> = {
+  connected: { label: "Connected", color: STATUS_COLORS.good },
+  connecting: { label: "Connecting…", color: STATUS_COLORS.warning },
+  lost: { label: "Connection lost", color: STATUS_COLORS.critical },
+};
+
+/** Coloured dot for the connection state; pulses while connecting. */
+function ConnectionDot({ state }: { state: ConnectionState }) {
+  return (
+    <span
+      className={cn("size-2 shrink-0 rounded-full", state === "connecting" && "animate-pulse")}
+      style={{ backgroundColor: CONNECTION[state].color }}
+    />
+  );
+}
+
 interface DashboardPageProps {
   credential: SshCredential;
   cluster: ClusterInfo;
@@ -140,6 +159,7 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
   // Start in the namespace used last time with this connection.
   const [namespace, setNamespace] = useState<string>(credential.lastNamespace ?? ALL);
   const namespaces = usePolling(listNamespaces, [], 60_000);
+  const connection = useConnection(credential.id);
   const ns = namespace === ALL ? undefined : namespace;
 
   function selectNamespace(next: string) {
@@ -367,13 +387,28 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
           )}
         >
           {collapsed ? (
-            <div className="flex justify-center p-4">
+            <div className="flex flex-col items-center gap-2 p-4">
               {withTip(
                 true,
                 `${credential.name} · ${cluster.context ?? "default context"} · ${cluster.version}`,
                 <span className="flex size-6 items-center justify-center">
                   <Network className="size-4 text-muted-foreground" />
                 </span>,
+              )}
+              {withTip(
+                true,
+                connection.state === "lost" ? "Connection lost · click to reconnect" : CONNECTION[connection.state].label,
+                <button
+                  type="button"
+                  aria-label={
+                    connection.state === "lost" ? "Connection lost. Reconnect" : CONNECTION[connection.state].label
+                  }
+                  disabled={connection.state !== "lost"}
+                  onClick={connection.reconnect}
+                  className="flex size-6 items-center justify-center rounded-md enabled:hover:bg-muted"
+                >
+                  <ConnectionDot state={connection.state} />
+                </button>,
               )}
             </div>
           ) : (
@@ -390,6 +425,19 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
               <Badge variant="outline" className="font-mono text-[10px]">
                 {cluster.version}
               </Badge>
+              <div
+                className="flex items-center gap-2 pt-1 text-xs"
+                role="status"
+                title={connection.error ?? undefined}
+              >
+                <ConnectionDot state={connection.state} />
+                <span style={{ color: CONNECTION[connection.state].color }}>{CONNECTION[connection.state].label}</span>
+              </div>
+              {connection.state === "lost" && (
+                <Button variant="outline" size="xs" className="mt-1 w-full" onClick={connection.reconnect}>
+                  <RefreshCw /> Reconnect
+                </Button>
+              )}
             </div>
           )}
 

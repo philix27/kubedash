@@ -74,6 +74,7 @@ pub fn run() {
             cluster::connect_cluster,
             cluster::test_connection,
             cluster::disconnect_cluster,
+            cluster::connection_status,
             cluster::cluster_overview,
             cluster::list_resources,
             pods::get_pod,

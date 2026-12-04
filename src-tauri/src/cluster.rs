@@ -388,6 +388,7 @@ pub async fn connect_cluster(
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
     cluster: State<'_, ClusterState>,
+    streams: State<'_, crate::pods::LogStreams>,
     databases: State<'_, crate::database::DbSessions>,
     credential_id: i64,
     trust_fingerprint: Option<String>,
@@ -398,7 +399,8 @@ pub async fn connect_cluster(
     };
     let (password, passphrase) = credentials::load_secrets(secrets.0.as_ref(), credential_id)?;
 
-    // Database tunnels ride on the old SSH session.
+    // Log streams and database tunnels ride on the old SSH session.
+    crate::pods::stop_all(&streams).await;
     databases.close_all().await;
     cluster.close().await;
     let session = open_session(
@@ -481,6 +483,35 @@ pub async fn test_connection(
             kube_error: Some(e.to_string()),
         }),
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionStatus {
+    pub connected: bool,
+    /// Why the cluster could not be reached.
+    pub error: Option<String>,
+}
+
+/// How long the health probe may take before the link counts as down. A dead
+/// SSH connection usually hangs instead of failing.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Checks that the API server still answers through the SSH tunnel. Failures
+/// are reported in the result, not as an error, so the UI can show them.
+#[tauri::command]
+pub async fn connection_status(cluster: State<'_, ClusterState>) -> AppResult<ConnectionStatus> {
+    let probe = async {
+        let client = cluster.client().await?;
+        client.apiserver_version().await?;
+        Ok::<(), AppError>(())
+    };
+    let error = match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some(format!("no answer from the cluster within {} seconds", PROBE_TIMEOUT.as_secs())),
+    };
+    Ok(ConnectionStatus { connected: error.is_none(), error })
 }
 
 #[tauri::command]

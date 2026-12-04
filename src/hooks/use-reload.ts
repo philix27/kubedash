@@ -4,6 +4,9 @@ import { useTabActive } from "@/hooks/use-tab-active";
 
 const RELOAD_EVENT = "kubedash:reload";
 
+/** Refetches what is on screen, as ⌘R / Ctrl+R does. */
+export const triggerReload = () => window.dispatchEvent(new Event(RELOAD_EVENT));
+
 /**
  * Makes ⌘R / Ctrl+R refetch what is on screen instead of reloading the
  * webview (which would drop the session and go back to the login page).
@@ -14,7 +17,7 @@ export function installReloadShortcut() {
     if (!(e.metaKey || e.ctrlKey) || e.altKey || e.key.toLowerCase() !== "r") return;
     // Never let the webview reload itself, with or without Shift.
     e.preventDefault();
-    if (!e.repeat) window.dispatchEvent(new Event(RELOAD_EVENT));
+    if (!e.repeat) triggerReload();
   });
 }
 

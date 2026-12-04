@@ -90,6 +90,10 @@ export const connectCluster = (credentialId: number, trustFingerprint?: string) 
 
 export const disconnectCluster = () => invoke<void>("disconnect_cluster");
 
+/** Whether the API server still answers through the SSH tunnel. */
+export const connectionStatus = () =>
+  invoke<{ connected: boolean; error: string | null }>("connection_status");
+
 export const clusterOverview = () => invoke<Overview>("cluster_overview");
 
 /** Raw Kubernetes objects. `namespace` undefined = all namespaces. */
