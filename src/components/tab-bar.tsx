@@ -45,7 +45,7 @@ export function TabBar({
         ref={strip}
         role="tablist"
         aria-label="Open tabs"
-        className="flex min-w-0 items-end gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex min-w-0 items-end gap-0.5 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         onWheel={(e) => {
           // Vertical wheel scrolls the strip sideways.
           if (e.deltaY && strip.current) strip.current.scrollLeft += e.deltaY;
@@ -76,13 +76,13 @@ export function TabBar({
                 if (e.key === "Delete" || e.key === "Backspace") onClose(tab.id);
               }}
               className={cn(
-                "group/tab relative -mb-px flex h-10 w-44 min-w-24 shrink cursor-default items-center gap-x-2 border-x border-b-0 pr-1 pl-3 text-xs transition-colors select-none",
+                "group/tab relative flex h-10 w-44 shrink-0 cursor-default items-center gap-x-2 border-x border-b-0 pr-1 pl-3 text-xs transition-colors select-none",
                 active
-                  ? "border-border bg-background text-foreground after:absolute after:inset-x-0 after:-bottom-px after:h-px after:bg-background"
+                  ? "border-border bg-background text-foreground"
                   : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
               )}
             >
-              {active && <span className="absolute inset-x-2 -bottom-px z-10 h-0.5 rounded-t bg-[#338ced]" aria-hidden />}
+              {active && <span className="absolute inset-x-2 bottom-0 z-10 h-0.5 rounded-t bg-[#338ced]" aria-hidden />}
               <tab.icon className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1 truncate">{tab.label}</span>
               <button
