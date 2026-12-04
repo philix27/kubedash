@@ -190,3 +190,24 @@ export const secretImportApply = (
   container: string,
   opts: { secret: string; text: string; keys: string[]; resourceVersion: string | null; restart: boolean },
 ) => invoke<SecretImportResult>("secret_import_apply", { namespace, pod: name, container, ...opts });
+
+// --- logs of a whole namespace ----------------------------------------------
+
+export interface NamespaceLogs {
+  /** Where lines come from: `pod` or `pod/container`. */
+  sources: string[];
+  /** Lines in time order, each starting with its timestamp. */
+  lines: string[];
+  /** For each line, the index of its source in `sources`. */
+  lineSources: number[];
+  /** A cap was hit, so older lines are missing. */
+  truncated: boolean;
+  /** Containers that could not be read, with the reason. */
+  skipped: string[];
+  pods: number;
+  containers: number;
+}
+
+/** Recent logs of every container in a namespace, or of the named pods only. */
+export const namespaceLogs = (namespace: string, sinceSeconds: number, pods?: string[]) =>
+  invoke<NamespaceLogs>("namespace_logs", { namespace, sinceSeconds, pods: pods?.length ? pods : null });

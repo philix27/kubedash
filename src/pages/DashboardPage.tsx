@@ -11,11 +11,9 @@ import {
   Copy,
   Database,
   EllipsisVertical,
-  FileBox,
   FileSliders,
   Globe,
   HardDrive,
-  KeyRound,
   LayoutDashboard,
   Layers,
   ListChecks,
@@ -24,7 +22,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  Scaling,
+  ScrollText,
   Server,
   Shield,
   Share2,
@@ -64,15 +62,30 @@ import {
 } from "@/lib/databases";
 import type { PodRef } from "@/lib/pods";
 import { cn } from "@/lib/utils";
+import { LogsView } from "@/views/LogsView";
 import { OverviewView } from "@/views/OverviewView";
 import { PortMappingsView } from "@/views/PortMappingsView";
+import { ResourceTabsView, type ResourceTab } from "@/views/ResourceTabsView";
 import { ResourceView } from "@/views/ResourceView";
 import { DatabaseView } from "@/views/database/DatabaseView";
 import { DbConnectionDialog } from "@/views/database/db-connection-dialog";
 import { PodDetailView } from "@/views/pod/PodDetailView";
 import { PodActions } from "@/views/pod/pod-actions";
 
-type ViewId = "overview" | "portmappings" | ResourceKind;
+type ViewId = "overview" | "logs" | "portmappings" | "configuration" | "storage" | ResourceKind;
+
+/** Pages that group several resource lists as tabs. */
+const RESOURCE_TABS: Partial<Record<ViewId, ResourceTab[]>> = {
+  configuration: [
+    { kind: "configmaps", label: "Config" },
+    { kind: "secrets", label: "Secrets" },
+    { kind: "horizontalpodautoscalers", label: "Autoscalers" },
+  ],
+  storage: [
+    { kind: "persistentvolumes", label: "Volumes" },
+    { kind: "persistentvolumeclaims", label: "Claims" },
+  ],
+};
 
 interface NavItem {
   id: ViewId;
@@ -81,7 +94,13 @@ interface NavItem {
 }
 
 const NAV: { section: string | null; items: NavItem[] }[] = [
-  { section: null, items: [{ id: "overview", label: "Overview", icon: LayoutDashboard }] },
+  {
+    section: null,
+    items: [
+      { id: "overview", label: "Overview", icon: LayoutDashboard },
+      { id: "logs", label: "Logs", icon: ScrollText },
+    ],
+  },
   {
     section: "Workloads",
     items: [
@@ -105,18 +124,10 @@ const NAV: { section: string | null; items: NavItem[] }[] = [
     ],
   },
   {
-    section: "Configuration",
+    section: "Cluster",
     items: [
-      { id: "configmaps", label: "Config", icon: FileSliders },
-      { id: "secrets", label: "Secrets", icon: KeyRound },
-      { id: "horizontalpodautoscalers", label: "Autoscalers", icon: Scaling },
-    ],
-  },
-  {
-    section: "Storage",
-    items: [
-      { id: "persistentvolumes", label: "Volumes", icon: HardDrive },
-      { id: "persistentvolumeclaims", label: "Claims", icon: FileBox },
+      { id: "configuration", label: "Configuration", icon: FileSliders },
+      { id: "storage", label: "Storage", icon: HardDrive },
     ],
   },
 ];
@@ -353,8 +364,12 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
           <div key={c.view} className="flex-1 overflow-y-auto p-6">
             {c.view === "overview" ? (
               <OverviewView />
+            ) : c.view === "logs" ? (
+              <LogsView namespace={ns} />
             ) : c.view === "portmappings" ? (
               <PortMappingsView namespace={ns} />
+            ) : c.view === "configuration" || c.view === "storage" ? (
+              <ResourceTabsView tabs={RESOURCE_TABS[c.view]!} namespace={ns} />
             ) : (
               <ResourceView
                 kind={c.view}

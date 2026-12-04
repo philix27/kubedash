@@ -158,6 +158,20 @@ interface LogViewerProps {
   emptyText?: string;
   /** Shown in the header while fullscreen (e.g. pod / container name). */
   title?: string;
+  /**
+   * When lines come from several places: for each line, where it is from
+   * (e.g. `pod/container`). Shown in its own column and matched by the filter.
+   */
+  lineSources?: string[];
+}
+
+/** Colours for the source column; a source keeps its colour by name. */
+const SOURCE_COLORS = ["#79b8ff", "#a5d6a7", "#f2a65a", "#c49cff", "#f48fb1", "#80deea", "#e6ee9c", "#ffab91"];
+
+function sourceColor(source: string): string {
+  let hash = 0;
+  for (let i = 0; i < source.length; i++) hash = (hash * 31 + source.charCodeAt(i)) | 0;
+  return SOURCE_COLORS[Math.abs(hash) % SOURCE_COLORS.length];
 }
 
 /**
@@ -166,7 +180,7 @@ interface LogViewerProps {
  * rendered, so large live streams stay fast. Sticks to the bottom while new
  * lines arrive unless the user scrolls up.
  */
-export function LogViewer({ lines, toolbar, status, emptyText = "No log output.", title }: LogViewerProps) {
+export function LogViewer({ lines, toolbar, status, emptyText = "No log output.", title, lineSources }: LogViewerProps) {
   const [filter, setFilter] = useState("");
   const [levelFilter, setLevelFilter] = useState<LevelFilter>("all");
   const [wrap, setWrap] = useState(true);
@@ -198,9 +212,23 @@ export function LogViewer({ lines, toolbar, status, emptyText = "No log output."
     return parsed.filter((l) => {
       if (levelFilter === "error" && l.level !== "error") return false;
       if (levelFilter === "warn" && l.level !== "error" && l.level !== "warn") return false;
-      return !q || l.text.toLowerCase().includes(q) || (l.timestamp?.includes(q) ?? false);
+      return (
+        !q ||
+        l.text.toLowerCase().includes(q) ||
+        (l.timestamp?.includes(q) ?? false) ||
+        (lineSources?.[l.number - 1]?.toLowerCase().includes(q) ?? false)
+      );
     });
-  }, [parsed, query, levelFilter]);
+  }, [parsed, query, levelFilter, lineSources]);
+
+  // Wide enough for the longest source, within reason; longer ones are cut
+  // at the start, since pod names differ at the end.
+  const sourceWidth = useMemo(() => {
+    if (!lineSources) return 0;
+    let longest = 0;
+    for (const s of new Set(lineSources)) longest = Math.max(longest, s.length);
+    return Math.min(longest, 36);
+  }, [lineSources]);
 
   const counts = useMemo(() => {
     let errors = 0;
@@ -252,7 +280,12 @@ export function LogViewer({ lines, toolbar, status, emptyText = "No log output."
   async function copy() {
     try {
       await navigator.clipboard.writeText(
-        visible.map((l) => (l.timestamp ? `${l.timestamp} ${l.text}` : l.text)).join("\n"),
+        visible
+          .map((l) => {
+            const source = lineSources?.[l.number - 1];
+            return [l.timestamp, source && `[${source}]`, l.text].filter(Boolean).join(" ");
+          })
+          .join("\n"),
       );
       toast.success(`Copied ${visible.length} lines`);
     } catch (err) {
@@ -369,6 +402,17 @@ export function LogViewer({ lines, toolbar, status, emptyText = "No log output."
                         title={line.timestamp ?? undefined}
                       >
                         {line.timestamp ? formatTime(line.timestamp) : ""}
+                      </span>
+                    )}
+                    {lineSources && (
+                      <span
+                        className="shrink-0 truncate pr-3 text-left [direction:rtl]"
+                        style={{ width: `${sourceWidth + 3}ch`, color: sourceColor(lineSources[line.number - 1] ?? "") }}
+                        title={lineSources[line.number - 1]}
+                      >
+                        {/* Right-to-left clipping keeps the end of the name; the mark keeps the text itself left-to-right. */}
+                        {"\u200e"}
+                        {lineSources[line.number - 1]}
                       </span>
                     )}
                     <span

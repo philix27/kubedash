@@ -6,6 +6,7 @@ mod db;
 mod envedit;
 mod envexport;
 mod error;
+mod nslogs;
 mod pods;
 mod secretimport;
 mod secrets;
@@ -88,6 +89,7 @@ pub fn run() {
             pods::stop_log_stream,
             pods::reveal_container_secrets,
             pods::pod_action,
+        nslogs::namespace_logs,
             envedit::env_edit_target,
             envedit::update_container_env,
             envedit::container_config_values,
