@@ -193,7 +193,12 @@ export function LogsView({ namespace }: { namespace?: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [namespace, seconds, selectedKey, reloadKey]);
 
+  // Short workload names in the column; full pod names on hover and in the filter.
   const lineSources = useMemo(
+    () => (logs ? logs.lineSources.map((i) => logs.sourceLabels[i] ?? "") : undefined),
+    [logs],
+  );
+  const lineSourceDetails = useMemo(
     () => (logs ? logs.lineSources.map((i) => logs.sources[i] ?? "") : undefined),
     [logs],
   );
@@ -237,6 +242,7 @@ export function LogsView({ namespace }: { namespace?: string }) {
       <LogViewer
         lines={logs?.lines ?? []}
         lineSources={lineSources}
+        lineSourceDetails={lineSourceDetails}
         title={`${namespace} · logs`}
         status={status}
         emptyText={

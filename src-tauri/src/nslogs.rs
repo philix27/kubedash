@@ -36,6 +36,9 @@ const CONCURRENCY: usize = 8;
 pub struct NamespaceLogs {
     /// Where lines come from: `pod` or `pod/container`.
     pub sources: Vec<String>,
+    /// Short name of each source for display: the workload's name instead of
+    /// the pod's generated one (`invest`, not `invest-997798db9-t684`).
+    pub source_labels: Vec<String>,
     /// Lines in time order, each starting with its RFC 3339 timestamp.
     pub lines: Vec<String>,
     /// For each line, the index of its source in `sources`.
@@ -46,6 +49,26 @@ pub struct NamespaceLogs {
     pub skipped: Vec<String>,
     pub pods: usize,
     pub containers: usize,
+}
+
+/// The name of what runs the pod, without the suffixes Kubernetes generates:
+/// the Deployment for `web-7d9f8c6b5-x2x4z`, the StatefulSet for `db-0`, the
+/// DaemonSet or Job for `agent-k8xzp`. A pod without a controller keeps its name.
+fn workload_name(pod: &Pod) -> String {
+    let name = pod.name_any();
+    let Some(owner) = pod.metadata.owner_references.iter().flatten().find(|o| o.controller == Some(true)) else {
+        return name;
+    };
+    if owner.kind != "ReplicaSet" {
+        return owner.name.clone();
+    }
+    // A Deployment's ReplicaSet is `<deployment>-<pod-template-hash>`.
+    let hash = pod.metadata.labels.as_ref().and_then(|l| l.get("pod-template-hash"));
+    hash.and_then(|h| owner.name.strip_suffix(&format!("-{h}")))
+        .or_else(|| owner.name.rsplit_once('-').map(|(base, _)| base))
+        .filter(|base| !base.is_empty())
+        .unwrap_or(&owner.name)
+        .to_string()
 }
 
 /// Nanoseconds since the epoch of the timestamp a log line starts with.
@@ -108,6 +131,7 @@ pub async fn namespace_logs(
     // One source per container; the container name is left out when the pod
     // has only one.
     let mut sources: Vec<String> = Vec::new();
+    let mut source_labels: Vec<String> = Vec::new();
     let mut targets: Vec<(u32, String, String)> = Vec::new();
     for pod in &found {
         let spec = pod.spec.clone().unwrap_or_default();
@@ -119,13 +143,10 @@ pub async fn namespace_logs(
             .map(|c| c.name.clone())
             .collect();
         for container in &containers {
-            let label = if containers.len() == 1 {
-                pod.name_any()
-            } else {
-                format!("{}/{container}", pod.name_any())
-            };
+            let named = |name: String| if containers.len() == 1 { name } else { format!("{name}/{container}") };
             targets.push((sources.len() as u32, pod.name_any(), container.clone()));
-            sources.push(label);
+            sources.push(named(pod.name_any()));
+            source_labels.push(named(workload_name(pod)));
         }
     }
 
@@ -171,6 +192,7 @@ pub async fn namespace_logs(
     let (lines, line_sources, cut) = merge(logs, MAX_TOTAL_LINES);
     Ok(NamespaceLogs {
         sources,
+        source_labels,
         lines,
         line_sources,
         truncated: truncated || cut,
@@ -183,6 +205,29 @@ pub async fn namespace_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_pods_after_their_workload() {
+        let pod = |name: &str, owner: Option<(&str, &str)>, hash: Option<&str>| -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {
+                    "name": name,
+                    "labels": hash.map(|h| serde_json::json!({ "pod-template-hash": h })),
+                    "ownerReferences": owner.map(|(kind, owner)| serde_json::json!([
+                        { "apiVersion": "v1", "kind": kind, "name": owner, "uid": "u", "controller": true }
+                    ])),
+                },
+            }))
+            .unwrap()
+        };
+        let rs = Some(("ReplicaSet", "invest-997798db9"));
+        assert_eq!(workload_name(&pod("invest-997798db9-t684", rs, Some("997798db9"))), "invest");
+        assert_eq!(workload_name(&pod("invest-997798db9-t684", rs, None)), "invest");
+        assert_eq!(workload_name(&pod("in-invest-api-5d4f-abcde", Some(("ReplicaSet", "in-invest-api-5d4f")), Some("5d4f"))), "in-invest-api");
+        assert_eq!(workload_name(&pod("db-0", Some(("StatefulSet", "db")), None)), "db");
+        assert_eq!(workload_name(&pod("agent-k8xzp", Some(("DaemonSet", "agent")), None)), "agent");
+        assert_eq!(workload_name(&pod("debug-shell", None, None)), "debug-shell");
+    }
 
     #[test]
     fn merges_sources_by_time() {

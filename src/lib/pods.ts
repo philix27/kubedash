@@ -196,6 +196,8 @@ export const secretImportApply = (
 export interface NamespaceLogs {
   /** Where lines come from: `pod` or `pod/container`. */
   sources: string[];
+  /** Short display name of each source: the workload's name, not the pod's generated one. */
+  sourceLabels: string[];
   /** Lines in time order, each starting with its timestamp. */
   lines: string[];
   /** For each line, the index of its source in `sources`. */

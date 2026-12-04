@@ -163,6 +163,12 @@ interface LogViewerProps {
    * (e.g. `pod/container`). Shown in its own column and matched by the filter.
    */
   lineSources?: string[];
+  /**
+   * The full name behind each `lineSources` entry when that is shortened
+   * (e.g. the pod behind a workload name): shown on hover, matched by the
+   * filter, and what tells two sources with the same short name apart.
+   */
+  lineSourceDetails?: string[];
 }
 
 /** Colours for the source column; a source keeps its colour by name. */
@@ -180,7 +186,7 @@ function sourceColor(source: string): string {
  * rendered, so large live streams stay fast. Sticks to the bottom while new
  * lines arrive unless the user scrolls up.
  */
-export function LogViewer({ lines, toolbar, status, emptyText = "No log output.", title, lineSources }: LogViewerProps) {
+export function LogViewer({ lines, toolbar, status, emptyText = "No log output.", title, lineSources, lineSourceDetails }: LogViewerProps) {
   const [filter, setFilter] = useState("");
   const [levelFilter, setLevelFilter] = useState<LevelFilter>("all");
   const [wrap, setWrap] = useState(true);
@@ -216,10 +222,11 @@ export function LogViewer({ lines, toolbar, status, emptyText = "No log output."
         !q ||
         l.text.toLowerCase().includes(q) ||
         (l.timestamp?.includes(q) ?? false) ||
-        (lineSources?.[l.number - 1]?.toLowerCase().includes(q) ?? false)
+        (lineSources?.[l.number - 1]?.toLowerCase().includes(q) ?? false) ||
+        (lineSourceDetails?.[l.number - 1]?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [parsed, query, levelFilter, lineSources]);
+  }, [parsed, query, levelFilter, lineSources, lineSourceDetails]);
 
   // Wide enough for the longest source, within reason; longer ones are cut
   // at the start, since pod names differ at the end.
@@ -407,8 +414,8 @@ export function LogViewer({ lines, toolbar, status, emptyText = "No log output."
                     {lineSources && (
                       <span
                         className="shrink-0 truncate pr-3 text-left [direction:rtl]"
-                        style={{ width: `${sourceWidth + 3}ch`, color: sourceColor(lineSources[line.number - 1] ?? "") }}
-                        title={lineSources[line.number - 1]}
+                        style={{ width: `${sourceWidth + 3}ch`, color: sourceColor((lineSourceDetails ?? lineSources)[line.number - 1] ?? "") }}
+                        title={(lineSourceDetails ?? lineSources)[line.number - 1]}
                       >
                         {/* Right-to-left clipping keeps the end of the name; the mark keeps the text itself left-to-right. */}
                         {"\u200e"}
