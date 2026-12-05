@@ -2,17 +2,13 @@ import { useCallback, useEffect, useMemo, useState, type ComponentType, type Mou
 import { toast } from "sonner";
 import { ask } from "@tauri-apps/plugin-dialog";
 import {
-  ArrowLeftRight,
   Box,
   Boxes,
-  CalendarClock,
   ChevronLeft,
   ChevronRight,
-  Copy,
   Database,
   EllipsisVertical,
   FileSliders,
-  Globe,
   HardDrive,
   LayoutDashboard,
   Layers,
@@ -23,10 +19,7 @@ import {
   Plus,
   RefreshCw,
   ScrollText,
-  Server,
-  Shield,
   Share2,
-  Split,
   SquarePlus,
   Trash2,
 } from "lucide-react";
@@ -72,10 +65,26 @@ import { DbConnectionDialog } from "@/views/database/db-connection-dialog";
 import { PodDetailView } from "@/views/pod/PodDetailView";
 import { PodActions } from "@/views/pod/pod-actions";
 
-type ViewId = "overview" | "logs" | "portmappings" | "configuration" | "storage" | ResourceKind;
+type ViewId = "overview" | "logs" | "sets" | "networking" | "configuration" | "storage" | ResourceKind;
 
-/** Pages that group several resource lists as tabs. */
+/** Pages that group several views as tabs; any other view is a single resource list. */
 const RESOURCE_TABS: Partial<Record<ViewId, ResourceTab[]>> = {
+  sets: [
+    { kind: "statefulsets", label: "StatefulSets" },
+    { kind: "daemonsets", label: "DaemonSets" },
+    { kind: "replicasets", label: "ReplicaSets" },
+  ],
+  jobs: [
+    { kind: "jobs", label: "Jobs" },
+    { kind: "cronjobs", label: "CronJobs" },
+  ],
+  networking: [
+    { kind: "services", label: "Services" },
+    { kind: "ingresses", label: "Ingress" },
+    { kind: "networkpolicies", label: "Network policies" },
+    { kind: "endpointslices", label: "Endpoints" },
+    { id: "portmappings", label: "Port mappings", render: (namespace) => <PortMappingsView namespace={namespace} /> },
+  ],
   configuration: [
     { kind: "configmaps", label: "Config" },
     { kind: "secrets", label: "Secrets" },
@@ -106,26 +115,14 @@ const NAV: { section: string | null; items: NavItem[] }[] = [
     items: [
       { id: "pods", label: "Pods", icon: Box },
       { id: "deployments", label: "Deployments", icon: Layers },
-      { id: "statefulsets", label: "StatefulSets", icon: Boxes },
-      { id: "daemonsets", label: "DaemonSets", icon: Server },
-      { id: "replicasets", label: "ReplicaSets", icon: Copy },
+      { id: "sets", label: "Sets", icon: Boxes },
       { id: "jobs", label: "Jobs", icon: ListChecks },
-      { id: "cronjobs", label: "CronJobs", icon: CalendarClock },
-    ],
-  },
-  {
-    section: "Networking",
-    items: [
-      { id: "services", label: "Services", icon: Share2 },
-      { id: "ingresses", label: "Ingress", icon: Globe },
-      { id: "networkpolicies", label: "Network policies", icon: Shield },
-      { id: "endpointslices", label: "Endpoints", icon: Split },
-      { id: "portmappings", label: "Port mappings", icon: ArrowLeftRight },
     ],
   },
   {
     section: "Cluster",
     items: [
+      { id: "networking", label: "Networking", icon: Share2 },
       { id: "configuration", label: "Configuration", icon: FileSliders },
       { id: "storage", label: "Storage", icon: HardDrive },
     ],
@@ -366,13 +363,11 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
               <OverviewView />
             ) : c.view === "logs" ? (
               <LogsView namespace={ns} />
-            ) : c.view === "portmappings" ? (
-              <PortMappingsView namespace={ns} />
-            ) : c.view === "configuration" || c.view === "storage" ? (
+            ) : RESOURCE_TABS[c.view] ? (
               <ResourceTabsView tabs={RESOURCE_TABS[c.view]!} namespace={ns} />
             ) : (
               <ResourceView
-                kind={c.view}
+                kind={c.view as ResourceKind}
                 namespace={ns}
                 onSelect={
                   c.view === "pods"
