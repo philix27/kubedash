@@ -15,7 +15,6 @@ cd "$(dirname "$0")/.."
 
 REPO="philix27/kubedash"
 KEY_FILE="${KUBEDASH_UPDATE_KEY:-$HOME/.tauri/kubedash.key}"
-BUNDLES="${BUNDLES:-app,dmg}"
 PUBLISH=false
 [[ "${1:-}" == "--publish" ]] && PUBLISH=true
 
@@ -27,7 +26,7 @@ export TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY_FILE")"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
 
 echo "==> Building kubedash $VERSION (universal: Apple Silicon + Intel)"
-npm run tauri -- build --target universal-apple-darwin --bundles "$BUNDLES"
+npm run tauri -- build --target universal-apple-darwin --bundles app
 
 BUNDLE="src-tauri/target/universal-apple-darwin/release/bundle"
 ARCHIVE="$BUNDLE/macos/kubedash.app.tar.gz"
@@ -37,11 +36,21 @@ OUT="release/$TAG"
 rm -rf "$OUT" && mkdir -p "$OUT"
 cp "$ARCHIVE" "$OUT/kubedash.app.tar.gz"
 FILES=("$OUT/kubedash.app.tar.gz")
-DMG="$BUNDLE/dmg/kubedash_${VERSION}_universal.dmg"
-if [[ -f "$DMG" ]]; then
-  cp "$DMG" "$OUT/"
-  FILES+=("$OUT/$(basename "$DMG")")
-fi
+
+# The installer image is made here, not by Tauri's dmg bundler: that one
+# mounts a temporary volume and ejects it at once, which fails with
+# "hdiutil: create failed - Resource busy" while antivirus software is still
+# scanning the new volume. `makehybrid` writes the image without mounting it.
+echo "==> Building the installer disk image"
+DMG="$OUT/kubedash_${VERSION}_universal.dmg"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir "$STAGE/root"
+ditto "$BUNDLE/macos/kubedash.app" "$STAGE/root/kubedash.app"
+ln -s /Applications "$STAGE/root/Applications"
+hdiutil makehybrid -quiet -hfs -hfs-volume-name kubedash -o "$STAGE/kubedash.dmg" "$STAGE/root"
+hdiutil convert -quiet "$STAGE/kubedash.dmg" -format UDZO -imagekey zlib-level=9 -o "$DMG"
+FILES+=("$DMG")
 
 # What installed apps read to learn about this release. One universal build
 # serves both architectures.
