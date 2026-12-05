@@ -1,10 +1,11 @@
 import { Popover } from "@base-ui/react/popover";
-import { Check, Minus, Plus, RotateCcw, Settings as SettingsIcon } from "lucide-react";
+import { ArrowUpCircle, Check, Loader2, Minus, Plus, RotateCcw, Settings as SettingsIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { DEFAULT_SETTINGS, FONT_SIZE, FONTS, THEMES, updateSettings, useSettings } from "@/lib/settings";
+import { canUpdate, checkForUpdate, installUpdate, useAppVersion, useUpdateState } from "@/lib/updater";
 import { cn } from "@/lib/utils";
 
 function Group({ label, children }: { label: string; children: React.ReactNode }) {
@@ -12,6 +13,47 @@ function Group({ label, children }: { label: string; children: React.ReactNode }
     <div className="space-y-1.5">
       <div className="text-xs font-medium text-muted-foreground">{label}</div>
       {children}
+    </div>
+  );
+}
+
+/** The running version, and the way to a newer one when there is one. */
+function VersionRow() {
+  const version = useAppVersion();
+  const { update, checking, installing, upToDate, error } = useUpdateState();
+  return (
+    <div className="space-y-2 border-t pt-3 text-xs">
+      <div className="flex items-center justify-between gap-3">
+        <span>
+          <span className="block font-medium">kubedash {version ?? "(development)"}</span>
+          <span className="block text-muted-foreground">
+            {update
+              ? `Version ${update.version} is available`
+              : checking
+                ? "Checking for updates…"
+                : error
+                  ? "Could not check for updates"
+                  : upToDate
+                    ? "You have the latest version"
+                    : canUpdate
+                      ? "Updates are checked automatically"
+                      : "Updates are off in development builds"}
+          </span>
+        </span>
+        {!update && canUpdate && (
+          <Button variant="ghost" size="sm" className="shrink-0" disabled={checking} onClick={() => checkForUpdate()}>
+            {checking && <Loader2 className="animate-spin" />}
+            Check
+          </Button>
+        )}
+      </div>
+      {error && !update && <p className="break-words text-muted-foreground">{error}</p>}
+      {update && (
+        <Button size="sm" className="w-full" disabled={installing} onClick={() => installUpdate()}>
+          {installing ? <Loader2 className="animate-spin" /> : <ArrowUpCircle />}
+          {installing ? "Installing…" : `Upgrade to ${update.version} and restart`}
+        </Button>
+      )}
     </div>
   );
 }
@@ -150,6 +192,8 @@ export function SettingsMenu() {
                 onCheckedChange={(on) => updateSettings({ showDatabases: on })}
               />
             </label>
+
+            <VersionRow />
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>
