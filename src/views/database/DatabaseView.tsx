@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import {
   ChevronRight,
   Columns3,
@@ -11,7 +11,10 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
+  Plus,
   RefreshCw,
   Rows3,
   Search,
@@ -35,6 +38,7 @@ import { errorMessage } from "@/lib/credentials";
 import {
   dbLocation,
   dbRunQuery,
+  dbTableColumns,
   dbTableDetails,
   dbTablePreview,
   ENGINE_LABEL,
@@ -42,6 +46,7 @@ import {
   listDbTables,
   openDatabase,
   TLS_LABEL,
+  type ColumnInfo,
   type DatabaseInfo,
   type DbConnection,
   type DbEngine,
@@ -61,6 +66,9 @@ const schemaKey = (database: string, schema: string) => `s:${database}\u0000${sc
 
 /** A place in the tree: the server (null), a database, or one of its tables. */
 type Selection = { database: string; table?: string } | null;
+
+/** Tables with this many rows or fewer (but not none) are marked as nearly empty. */
+const LOW_ROWS = 10;
 
 /** The right-hand pane's first tab: the listing of databases or of a database's tables. */
 const BROWSE = "browse";
@@ -106,7 +114,9 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [queryOpen, setQueryOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // One query editor for the whole view: every table's SQL tab shows this state.
+  const [query, setQuery] = useState<QueryState>(EMPTY_QUERY);
   const [openTables, setOpenTables] = useState<OpenTable[]>([]);
   const [activeTab, setActiveTab] = useState<string>(BROWSE);
   const nodesRef = useRef(nodes);
@@ -236,8 +246,6 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
   const activeTable = openTables.find((o) => o.id === activeTab) ?? null;
   /** The tree's current copy of an open table. */
   const fresh = (o: OpenTable) => nodes[o.database]?.tables?.find((t) => tableKey(t) === tableKey(o.table)) ?? o.table;
-  /** Where the query editor runs: the database of what is in view. */
-  const queryDatabase = activeTable?.database ?? selection?.database ?? session?.database ?? null;
   const selectedMultiSchema =
     connection.engine === "postgres" && new Set((selectedNode?.tables ?? []).map((t) => t.schema)).size > 1;
 
@@ -259,7 +267,7 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
 
       <div className="flex min-h-0 flex-1">
         {/* Tree: databases › schemas › tables */}
-        <div className="flex w-72 shrink-0 flex-col border-r">
+        <div className={cn("w-60 shrink-0 flex-col border-r", sidebarOpen ? "flex" : "hidden")}>
           <div className="flex items-center gap-1 p-2">
             <Button
               variant="outline"
@@ -309,10 +317,10 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
                   <TreeRow
                     key={tableKey(t)}
                     depth={depth}
-                    icon={<TableIcon kind={t.kind} />}
+                    icon={<TableIcon kind={t.kind} className={t.rows === 0 ? "opacity-45" : undefined} />}
                     label={t.name}
                     tooltip={<TableTooltip table={t} path={tablePath(t)} />}
-                    empty={t.rows === 0}
+                    tone={t.rows === 0 ? "empty" : t.rows !== null && t.rows <= LOW_ROWS ? "low" : undefined}
                     selected={activeTab === openTableId(db.name, t)}
                     onClick={() => openTable(db.name, t)}
                   />
@@ -384,6 +392,18 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
         {/* Detail: a Browse tab, then one tab per open table */}
         <div className="flex min-w-0 flex-1 flex-col">
           <TableTabs
+            leading={
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((o) => !o)}
+                title={sidebarOpen ? "Hide the database list" : "Show the database list"}
+                aria-label={sidebarOpen ? "Hide the database list" : "Show the database list"}
+                aria-expanded={sidebarOpen}
+                className="flex h-9 w-9 shrink-0 items-center justify-center border-r text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+              >
+                {sidebarOpen ? <PanelLeftClose className="size-4" /> : <PanelLeftOpen className="size-4" />}
+              </button>
+            }
             tabs={openTables.map((o) => ({
               id: o.id,
               label: o.table.name,
@@ -394,29 +414,16 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
             onSelect={setActiveTab}
             onClose={closeTable}
           />
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-6">
-            <div className="flex items-center justify-between gap-4">
-              <Breadcrumb
-                root={connection.name}
-                selection={
-                  activeTable ? { database: activeTable.database, table: tablePath(activeTable.table) } : selection
-                }
-                onRoot={() => {
-                  setSelection(null);
-                  setActiveTab(BROWSE);
-                }}
-                onDatabase={openDb}
-              />
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setQueryOpen(true)}
-                title={queryDatabase ? `Query ${queryDatabase}` : "Query this server"}
-                className="shrink-0"
-              >
-                <SquareTerminal /> SQL
-              </Button>
-            </div>
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-6">
+            <Breadcrumb
+              root={connection.name}
+              selection={activeTable ? { database: activeTable.database, table: tablePath(activeTable.table) } : selection}
+              onRoot={() => {
+                setSelection(null);
+                setActiveTab(BROWSE);
+              }}
+              onDatabase={openDb}
+            />
             {error && <ErrorCard message={error} />}
             {activeTab !== BROWSE ? null : selection ? (
               selectedNode?.error ? (
@@ -439,27 +446,41 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
             )}
             {/* Open tables stay mounted, so going back to one is instant. */}
             {openTables.map((o) => (
-              <div key={o.id} hidden={o.id !== activeTab}>
+              <div
+                key={o.id}
+                // On the Data tab the table fills the pane and scrolls inside it; other tabs scroll the pane.
+                className={cn(o.id === activeTab ? "flex flex-1 flex-col has-[[data-fill]]:min-h-0" : "hidden")}
+              >
                 <TableDetail
                   connectionId={connection.id}
                   engine={connection.engine}
                   database={o.database}
                   table={fresh(o)}
                   active={o.id === activeTab}
+                  sqlEditor={
+                    o.id === activeTab && (
+                      <QueryEditor
+                        query={query}
+                        setQuery={setQuery}
+                        connectionId={connection.id}
+                        engine={connection.engine}
+                        database={o.database}
+                        tables={nodes[o.database]?.tables ?? null}
+                        onLoadTables={(database) => {
+                          const node = nodesRef.current[database];
+                          if (!node?.tables && !node?.loading) loadTables(database);
+                        }}
+                        table={tableKey(o.table)}
+                        suggestion={`SELECT * FROM ${sqlName(connection.engine, o.table)} LIMIT 100;`}
+                      />
+                    )
+                  }
                 />
               </div>
             ))}
           </div>
         </div>
       </div>
-
-      <QuerySheet
-        open={queryOpen}
-        onOpenChange={setQueryOpen}
-        connectionId={connection.id}
-        database={queryDatabase}
-        suggestion={activeTable ? `SELECT * FROM ${sqlName(connection.engine, activeTable.table)} LIMIT 100;` : ""}
-      />
     </div>
   );
 }
@@ -473,11 +494,14 @@ function sqlName(engine: DbEngine, t: Pick<TableInfo, "schema" | "name">): strin
 
 /** The strip of tabs over the right-hand pane. */
 function TableTabs({
+  leading,
   tabs,
   activeId,
   onSelect,
   onClose,
 }: {
+  /** Shown before the tabs. */
+  leading?: ReactNode;
   tabs: { id: string; label: string; title: string; kind: string }[];
   activeId: string;
   onSelect: (id: string) => void;
@@ -491,6 +515,7 @@ function TableTabs({
   const line = <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#338ced]" aria-hidden />;
   return (
     <div role="tablist" aria-label="Open tables" className="flex shrink-0 overflow-x-auto border-b bg-muted/30">
+      {leading}
       <button
         type="button"
         role="tab"
@@ -540,154 +565,196 @@ function TableTabs({
   );
 }
 
+/** Everything the query editor holds. Kept by the view, so it is the same in every table's SQL tab. */
+interface QueryState {
+  sql: string;
+  output: QueryOutput | null;
+  /** Database the output came from. */
+  ranIn: string | null;
+  error: string | null;
+  running: boolean;
+  /** The builder is unfolded. */
+  building: boolean;
+  builder: BuilderState;
+  /** Database the builder's choices are for. */
+  builderDatabase: string | null;
+}
+
 /**
- * The query editor: a sheet from the left that runs one statement at a time,
- * read-only, in the database of what is in view. Stays mounted, so the query
- * and its result are still there when the sheet is opened again.
+ * The SQL tab: runs one statement at a time, read-only, in the database of
+ * the table whose tab it is shown in.
  */
-function QuerySheet({
-  open,
-  onOpenChange,
+function QueryEditor({
+  query,
+  setQuery,
   connectionId,
+  engine,
   database,
+  tables,
+  onLoadTables,
+  table,
   suggestion,
 }: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  query: QueryState;
+  setQuery: Dispatch<SetStateAction<QueryState>>;
   connectionId: number;
-  database: string | null;
-  /** Put in the editor when it is opened empty. */
+  engine: DbEngine;
+  database: string;
+  /** Tables of `database` for the builder; null until loaded. */
+  tables: TableInfo[] | null;
+  onLoadTables: (database: string) => void;
+  /** `tableKey` of the table in view, which the builder starts on. */
+  table: string;
+  /** Put in the editor when it is empty. */
   suggestion: string;
 }) {
-  const [sql, setSql] = useState("");
-  const [output, setOutput] = useState<QueryOutput | null>(null);
-  const [ranIn, setRanIn] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [running, setRunning] = useState(false);
+  const { sql, output, ranIn, error, running, building, builder } = query;
+  const patch = (p: Partial<QueryState>) => setQuery((q) => ({ ...q, ...p }));
 
+  // Shown (in this table's tab, or again in another's).
   useEffect(() => {
-    if (open) setSql((current) => (current.trim() ? current : suggestion));
+    if (!tables) onLoadTables(database);
+    setQuery((q) => ({
+      ...q,
+      sql: q.sql.trim() ? q.sql : suggestion,
+      builderDatabase: database,
+      // The builder's choices belong to one database: start over in another,
+      // and start on the table in view when none is chosen yet.
+      builder:
+        q.builderDatabase !== database
+          ? { ...EMPTY_BUILDER, table }
+          : q.builder.table
+            ? q.builder
+            : { ...q.builder, table },
+    }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [database]);
 
   async function run() {
     if (running || !sql.trim()) return;
-    setRunning(true);
-    setError(null);
+    patch({ running: true, error: null });
     try {
-      setOutput(await dbRunQuery(connectionId, database, sql));
-      setRanIn(database);
+      const result = await dbRunQuery(connectionId, database, sql);
+      patch({ output: result, ranIn: database, running: false });
     } catch (err) {
-      setOutput(null);
-      setError(errorMessage(err));
-    } finally {
-      setRunning(false);
+      patch({ output: null, error: errorMessage(err), running: false });
     }
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="left" className="gap-0 data-[side=left]:w-[min(64rem,92vw)] data-[side=left]:sm:max-w-none">
-        <SheetHeader className="pr-12">
-          <SheetTitle className="flex items-center gap-2">
-            <SquareTerminal className="size-4 shrink-0 text-muted-foreground" />
-            SQL query
-          </SheetTitle>
-          <SheetDescription className="flex flex-wrap items-center gap-2">
-            <span>
-              Runs in{" "}
-              {database ? <span className="font-mono text-foreground">{database}</span> : "the connection's own database"}
-            </span>
-            <Badge variant="secondary" className="text-[10px]">
-              read-only
-            </Badge>
-            <span>One statement at a time; the first 1,000 rows are shown.</span>
-          </SheetDescription>
-        </SheetHeader>
+    <div className="space-y-3">
+      <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>
+          Runs in <span className="font-mono text-foreground">{database}</span>
+        </span>
+        <Badge variant="secondary" className="text-[10px]">
+          read-only
+        </Badge>
+        <span>One statement at a time; the first 1,000 rows are shown.</span>
+      </p>
 
-        <div className="space-y-2 px-4 pb-3">
-          <textarea
-            value={sql}
-            onChange={(e) => setSql(e.target.value)}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                e.preventDefault();
-                run();
-              }
-            }}
-            placeholder="SELECT …"
-            aria-label="SQL query"
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            autoFocus
-            className="h-40 w-full resize-y rounded-md border bg-transparent px-3 py-2 font-mono text-xs leading-relaxed outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+      <button
+        type="button"
+        onClick={() => patch({ building: !building })}
+        aria-expanded={building}
+        className="flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+      >
+        <ChevronRight className={cn("size-3.5 transition-transform", building && "rotate-90")} />
+        Query builder
+        <span className="font-normal">· pick a table and filters; the query below is written for you</span>
+      </button>
+      {building &&
+        (!tables ? (
+          <Skeleton className="h-10" />
+        ) : (
+          <QueryBuilder
+            connectionId={connectionId}
+            engine={engine}
+            database={database}
+            tables={tables}
+            state={builder}
+            onState={(next) => patch({ builder: next })}
+            onSql={(next) => patch({ sql: next })}
           />
-          <div className="flex items-center gap-3">
-            <Button size="sm" onClick={run} disabled={running || !sql.trim()}>
-              {running ? <Loader2 className="animate-spin" /> : <Play />} Run
-            </Button>
-            <span className="text-xs text-muted-foreground">⌘↵ to run</span>
-            {output && !running && (
-              <span className="ml-auto text-xs text-muted-foreground">
-                {output.columns.length > 0
-                  ? `${output.rows.length.toLocaleString()} ${output.rows.length === 1 ? "row" : "rows"}${output.truncated ? " (more were cut off)" : ""}`
-                  : "Done"}
-                {" · "}
-                {output.elapsedMs.toLocaleString()} ms{ranIn ? ` · ${ranIn}` : ""}
-              </span>
-            )}
-          </div>
-        </div>
+        ))}
 
-        <div className="min-h-0 flex-1 overflow-auto border-t">
-          {error ? (
-            <div className="p-4">
-              <ErrorCard message={error} />
-            </div>
-          ) : !output ? (
-            <p className="p-6 text-center text-sm text-muted-foreground">
-              {running ? "Running…" : "Results appear here."}
-            </p>
-          ) : output.columns.length === 0 ? (
-            <p className="p-6 text-center text-sm text-muted-foreground">
-              {output.rowsAffected === null
-                ? "The statement returned no rows."
-                : `The statement returned no rows (${output.rowsAffected.toLocaleString()} affected).`}
-            </p>
-          ) : (
-            <table className="w-max min-w-full border-collapse font-mono text-xs">
-              <thead className="sticky top-0 z-10 bg-popover">
-                <tr className="border-b">
-                  <th className="w-10 border-r px-2 py-2 text-right font-normal text-muted-foreground">#</th>
-                  {output.columns.map((c, i) => (
-                    <th key={i} className="border-r px-3 py-2 text-left font-medium whitespace-nowrap last:border-r-0">
-                      {c}
-                    </th>
+      <textarea
+        value={sql}
+        onChange={(e) => patch({ sql: e.target.value })}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            run();
+          }
+        }}
+        placeholder="SELECT …"
+        aria-label="SQL query"
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        className="h-32 w-full resize-y rounded-md border bg-transparent px-3 py-2 font-mono text-xs leading-relaxed outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+      />
+      <div className="flex items-center gap-3">
+        <Button size="sm" onClick={run} disabled={running || !sql.trim()}>
+          {running ? <Loader2 className="animate-spin" /> : <Play />} Run
+        </Button>
+        <span className="text-xs text-muted-foreground">⌘↵ to run</span>
+        {output && !running && (
+          <span className="ml-auto text-xs text-muted-foreground">
+            {output.columns.length > 0
+              ? `${output.rows.length.toLocaleString()} ${output.rows.length === 1 ? "row" : "rows"}${output.truncated ? " (more were cut off)" : ""}`
+              : "Done"}
+            {" · "}
+            {output.elapsedMs.toLocaleString()} ms{ranIn ? ` · ${ranIn}` : ""}
+          </span>
+        )}
+      </div>
+
+      {error ? (
+        <ErrorCard message={error} />
+      ) : !output ? (
+        <p className="rounded-lg border py-8 text-center text-sm text-muted-foreground">
+          {running ? "Running…" : "Results appear here."}
+        </p>
+      ) : output.columns.length === 0 ? (
+        <p className="rounded-lg border py-8 text-center text-sm text-muted-foreground">
+          {output.rowsAffected === null
+            ? "The statement returned no rows."
+            : `The statement returned no rows (${output.rowsAffected.toLocaleString()} affected).`}
+        </p>
+      ) : (
+        <div className="max-h-[70vh] overflow-auto rounded-lg border">
+          <table className="w-max min-w-full border-collapse font-mono text-xs">
+            <thead className="sticky top-0 z-10 bg-background">
+              <tr className="border-b">
+                <th className="w-10 border-r px-2 py-2 text-right font-normal text-muted-foreground">#</th>
+                {output.columns.map((c, i) => (
+                  <th key={i} className="border-r px-3 py-2 text-left font-medium whitespace-nowrap last:border-r-0">
+                    {c}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {output.rows.map((row, i) => (
+                <tr key={i} className="border-b last:border-b-0 hover:bg-muted/40">
+                  <td className="border-r px-2 py-1.5 text-right text-muted-foreground tabular-nums">{i + 1}</td>
+                  {row.map((v, j) => (
+                    <td
+                      key={j}
+                      className="max-w-80 truncate border-r px-3 py-1.5 select-text last:border-r-0"
+                      title={v !== null && v.length > 60 ? v : undefined}
+                    >
+                      {v === null ? <span className="text-muted-foreground/60 italic">NULL</span> : v}
+                    </td>
                   ))}
                 </tr>
-              </thead>
-              <tbody>
-                {output.rows.map((row, i) => (
-                  <tr key={i} className="border-b hover:bg-muted/40">
-                    <td className="border-r px-2 py-1.5 text-right text-muted-foreground tabular-nums">{i + 1}</td>
-                    {row.map((v, j) => (
-                      <td
-                        key={j}
-                        className="max-w-80 truncate border-r px-3 py-1.5 select-text last:border-r-0"
-                        title={v !== null && v.length > 60 ? v : undefined}
-                      >
-                        {v === null ? <span className="text-muted-foreground/60 italic">NULL</span> : v}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+              ))}
+            </tbody>
+          </table>
         </div>
-      </SheetContent>
-    </Sheet>
+      )}
+    </div>
   );
 }
 
@@ -700,7 +767,7 @@ function TreeRow({
   tooltip,
   selected,
   dim,
-  empty,
+  tone,
   open,
   onToggle,
   onClick,
@@ -714,8 +781,8 @@ function TreeRow({
   tooltip?: ReactNode;
   selected?: boolean;
   dim?: boolean;
-  /** A table without rows: tinted red. */
-  empty?: boolean;
+  /** A table without rows is greyed out; one with only a few is tinted orange. */
+  tone?: "empty" | "low";
   /** Set for folders. */
   open?: boolean;
   onToggle?: () => void;
@@ -738,8 +805,9 @@ function TreeRow({
       className={cn(
         "flex h-7 items-center rounded-md pr-2 text-muted-foreground hover:bg-muted hover:text-foreground",
         selected && "bg-muted text-foreground",
-        empty && "bg-destructive/10 hover:bg-destructive/20",
-        empty && selected && "bg-destructive/25",
+        tone === "empty" && !selected && "text-muted-foreground/45",
+        tone === "low" && "bg-[#fbb315]/10 hover:bg-[#fbb315]/20",
+        tone === "low" && selected && "bg-[#fbb315]/25",
       )}
       style={{ paddingLeft: 2 + depth * 14 }}
     >
@@ -1090,6 +1158,7 @@ function TableDetail({
   database,
   table,
   active,
+  sqlEditor,
 }: {
   connectionId: number;
   engine: DbEngine;
@@ -1097,8 +1166,10 @@ function TableDetail({
   table: TableInfo;
   /** False while another tab is in front: ⌘R then leaves this one alone. */
   active: boolean;
+  /** The view's query editor, shown in the SQL tab. */
+  sqlEditor: ReactNode;
 }) {
-  const [tab, setTab] = useState<"data" | "columns" | "info">("data");
+  const [tab, setTab] = useState<"data" | "columns" | "info" | "sql">("data");
   const [details, setDetails] = useState<TableDetails | null>(null);
   const [detailsError, setDetailsError] = useState<string | null>(null);
 
@@ -1144,10 +1215,14 @@ function TableDetail({
   });
 
   return (
-    <div className="space-y-4">
+    <div data-fill={tab === "data" ? "" : undefined} className={cn("flex flex-1 flex-col gap-4", tab === "data" && "min-h-0")}>
       {error && <ErrorCard message={error} />}
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)}>
+      <Tabs
+        value={tab}
+        onValueChange={(v) => setTab(v as typeof tab)}
+        className={cn(tab === "data" && "min-h-0 flex-1")}
+      >
         <div className="flex items-end justify-between gap-4 border-b">
           <TabsList variant="line" className="h-auto justify-start gap-1 rounded-none p-0">
             {(
@@ -1155,6 +1230,7 @@ function TableDetail({
                 ["data", "Data", Rows3],
                 ["columns", "Columns", Columns3],
                 ["info", "Info", Info],
+                ["sql", "SQL", SquareTerminal],
               ] as const
             ).map(([id, label, Icon]) => (
               <TabsTrigger
@@ -1186,27 +1262,29 @@ function TableDetail({
               rows
               </>
             )}
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={load}
-              disabled={loading}
-              title="Reload this table"
-              aria-label="Reload this table"
-            >
-              <RefreshCw className={cn(loading && "animate-spin")} />
-            </Button>
+            {tab !== "sql" && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={load}
+                disabled={loading}
+                title="Reload this table"
+                aria-label="Reload this table"
+              >
+                <RefreshCw className={cn(loading && "animate-spin")} />
+              </Button>
+            )}
           </div>
         </div>
 
-        <TabsContent value="data" className="pt-3">
+        <TabsContent value="data" className="flex min-h-0 flex-1 flex-col pt-3">
           {!preview ? (
             !error && <Skeleton className="h-64" />
           ) : preview.rows.length === 0 ? (
             <p className="py-8 text-center text-sm text-muted-foreground">The table is empty.</p>
           ) : (
-            <div className="space-y-2">
-              <div className="max-h-[calc(100vh-20rem)] overflow-auto rounded-lg border">
+            <div className="flex min-h-0 flex-1 flex-col gap-2">
+              <div className="min-h-0 overflow-auto rounded-lg border">
                 <table className="w-max min-w-full border-collapse font-mono text-xs">
                   <thead className="sticky top-0 z-10 bg-background">
                     <tr className="border-b">
@@ -1301,6 +1379,10 @@ function TableDetail({
           )}
         </TabsContent>
 
+        <TabsContent value="sql" className="pt-3">
+          {tab === "sql" && sqlEditor}
+        </TabsContent>
+
         <TabsContent value="info" className="pt-3">
           {detailsError && <ErrorCard message={detailsError} />}
           <TableInfoList
@@ -1376,5 +1458,387 @@ function TableInfoList({
         </div>
       )}
     </dl>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Query builder
+// ---------------------------------------------------------------------------
+
+type FilterOp = "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "contains" | "starts" | "ends" | "in" | "null" | "notnull";
+
+const OP_LABEL: Record<FilterOp, string> = {
+  eq: "is",
+  ne: "is not",
+  gt: "greater than",
+  gte: "at least",
+  lt: "less than",
+  lte: "at most",
+  contains: "contains",
+  starts: "starts with",
+  ends: "ends with",
+  in: "is one of",
+  null: "is empty (NULL)",
+  notnull: "is not empty",
+};
+
+interface BuilderFilter {
+  id: number;
+  column: string;
+  op: FilterOp;
+  value: string;
+}
+
+/** The choices made in the query builder. */
+interface BuilderState {
+  /** `tableKey` of the table queried. */
+  table: string | null;
+  /** Columns to return; none means all. */
+  columns: string[];
+  filters: BuilderFilter[];
+  /** True: a row needs to pass any filter. False: all of them. */
+  any: boolean;
+  sort: string | null;
+  descending: boolean;
+  limit: string;
+}
+
+const EMPTY_BUILDER: BuilderState = {
+  table: null,
+  columns: [],
+  filters: [],
+  any: false,
+  sort: null,
+  descending: false,
+  limit: "100",
+};
+
+const EMPTY_QUERY: QueryState = {
+  sql: "",
+  output: null,
+  ranIn: null,
+  error: null,
+  running: false,
+  building: true,
+  builder: EMPTY_BUILDER,
+  builderDatabase: null,
+};
+
+/** Select value for "nothing chosen" (an empty string would clear the select). */
+const NONE = "__none__";
+
+function sqlIdent(engine: DbEngine, name: string): string {
+  return engine === "mysql" ? `\`${name.replace(/`/g, "``")}\`` : `"${name.replace(/"/g, '""')}"`;
+}
+
+/** A string literal. MySQL also reads backslashes as escapes, so they are doubled there. */
+function sqlString(engine: DbEngine, value: string): string {
+  const v = engine === "mysql" ? value.replace(/\\/g, "\\\\") : value;
+  return `'${v.replace(/'/g, "''")}'`;
+}
+
+function filterSql(engine: DbEngine, f: BuilderFilter): string {
+  const col = sqlIdent(engine, f.column);
+  const str = (v: string) => sqlString(engine, v);
+  // In a pattern, the text typed stands for itself: % and _ are not wildcards.
+  const literal = f.value.replace(/[\\%_]/g, "\\$&");
+  // Postgres: LIKE needs text, and ILIKE ignores case as MySQL's LIKE usually does.
+  const like = (pattern: string) =>
+    engine === "postgres" ? `${col}::text ILIKE ${str(pattern)}` : `${col} LIKE ${str(pattern)}`;
+  switch (f.op) {
+    case "eq":
+      return `${col} = ${str(f.value)}`;
+    case "ne":
+      return `${col} <> ${str(f.value)}`;
+    case "gt":
+      return `${col} > ${str(f.value)}`;
+    case "gte":
+      return `${col} >= ${str(f.value)}`;
+    case "lt":
+      return `${col} < ${str(f.value)}`;
+    case "lte":
+      return `${col} <= ${str(f.value)}`;
+    case "contains":
+      return like(`%${literal}%`);
+    case "starts":
+      return like(`${literal}%`);
+    case "ends":
+      return like(`%${literal}`);
+    case "in":
+      return `${col} IN (${f.value
+        .split(",")
+        .map((v) => str(v.trim()))
+        .join(", ")})`;
+    case "null":
+      return `${col} IS NULL`;
+    case "notnull":
+      return `${col} IS NOT NULL`;
+  }
+}
+
+/** The statement the builder's choices stand for. */
+function buildSql(engine: DbEngine, table: Pick<TableInfo, "schema" | "name">, b: BuilderState): string {
+  const columns = b.columns.length ? b.columns.map((c) => sqlIdent(engine, c)).join(", ") : "*";
+  const lines = [`SELECT ${columns}`, `FROM ${sqlName(engine, table)}`];
+  const filters = b.filters.filter((f) => f.column).map((f) => filterSql(engine, f));
+  filters.forEach((f, i) => lines.push(i === 0 ? `WHERE ${f}` : `  ${b.any ? "OR" : "AND"} ${f}`));
+  if (b.sort) lines.push(`ORDER BY ${sqlIdent(engine, b.sort)}${b.descending ? " DESC" : ""}`);
+  const limit = Number(b.limit);
+  if (b.limit.trim() && Number.isInteger(limit) && limit > 0) lines.push(`LIMIT ${limit}`);
+  return `${lines.join("\n")};`;
+}
+
+const builderLabel = "w-16 shrink-0 pt-1.5 text-xs text-muted-foreground";
+
+/**
+ * Builds a SELECT by picking a table, columns, filters, a sort and a limit.
+ * Every change writes the statement through `onSql`; nothing else does, so
+ * a query typed by hand is only replaced when the builder is used again.
+ */
+function QueryBuilder({
+  connectionId,
+  engine,
+  database,
+  tables,
+  state,
+  onState,
+  onSql,
+}: {
+  connectionId: number;
+  engine: DbEngine;
+  database: string;
+  tables: TableInfo[];
+  state: BuilderState;
+  onState: (state: BuilderState) => void;
+  onSql: (sql: string) => void;
+}) {
+  const [columns, setColumns] = useState<ColumnInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const nextId = useRef(1);
+  const table = tables.find((t) => tableKey(t) === state.table) ?? null;
+  const label = (t: TableInfo) => (engine === "postgres" ? tableKey(t) : t.name);
+
+  useEffect(() => {
+    setColumns(null);
+    setError(null);
+    if (!table) return;
+    let stale = false;
+    dbTableColumns(connectionId, database, table.schema, table.name)
+      .then((cols) => !stale && setColumns(cols))
+      .catch((err) => !stale && setError(errorMessage(err)));
+    return () => {
+      stale = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionId, database, state.table]);
+
+  function change(patch: Partial<BuilderState>) {
+    const next = { ...state, ...patch };
+    onState(next);
+    const target = tables.find((t) => tableKey(t) === next.table);
+    if (target) onSql(buildSql(engine, target, next));
+  }
+
+  const setFilter = (id: number, patch: Partial<BuilderFilter>) =>
+    change({ filters: state.filters.map((f) => (f.id === id ? { ...f, ...patch } : f)) });
+
+  const columnSelect = (value: string | null, onChange: (column: string | null) => void, none: string) => (
+    <Select value={value ?? NONE} onValueChange={(v) => v && onChange(v === NONE ? null : v)}>
+      <SelectTrigger size="sm" className="w-44 font-mono text-xs">
+        <SelectValue>{(v: string) => (v === NONE ? <span className="font-sans text-muted-foreground">{none}</span> : v)}</SelectValue>
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={NONE}>{none}</SelectItem>
+        {(columns ?? []).map((c) => (
+          <SelectItem key={c.name} value={c.name} className="font-mono text-xs">
+            {c.name}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+
+  return (
+    <div className="space-y-2 rounded-md border bg-muted/20 p-3">
+      <div className="flex gap-3">
+        <span className={builderLabel}>Table</span>
+        <Select
+          value={state.table ?? NONE}
+          onValueChange={(v) => v && v !== NONE && change({ ...EMPTY_BUILDER, limit: state.limit, table: v })}
+        >
+          <SelectTrigger size="sm" className="w-72 font-mono text-xs">
+            <SelectValue>
+              {(v: string) => {
+                const t = tables.find((x) => tableKey(x) === v);
+                return t ? label(t) : <span className="font-sans text-muted-foreground">Choose a table…</span>;
+              }}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            {tables.map((t) => (
+              <SelectItem key={tableKey(t)} value={tableKey(t)} className="font-mono text-xs">
+                {label(t)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      {error && <p className="text-xs text-destructive">{error}</p>}
+
+      {table && columns && (
+        <>
+          <div className="flex gap-3">
+            <span className={builderLabel}>Columns</span>
+            <div className="flex max-h-20 min-w-0 flex-1 flex-wrap gap-1 overflow-y-auto">
+              <BuilderChip on={state.columns.length === 0} onClick={() => change({ columns: [] })}>
+                all
+              </BuilderChip>
+              {columns.map((c) => {
+                const on = state.columns.includes(c.name);
+                return (
+                  <BuilderChip
+                    key={c.name}
+                    on={on}
+                    title={c.dataType}
+                    onClick={() =>
+                      change({
+                        // Kept in the table's own order, whatever order they were clicked in.
+                        columns: columns
+                          .map((x) => x.name)
+                          .filter((n) => (n === c.name ? !on : state.columns.includes(n))),
+                      })
+                    }
+                  >
+                    {c.name}
+                  </BuilderChip>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex gap-3">
+            <span className={builderLabel}>Where</span>
+            <div className="min-w-0 flex-1 space-y-1.5">
+              {state.filters.map((f) => (
+                <div key={f.id} className="flex flex-wrap items-center gap-1.5">
+                  {columnSelect(f.column || null, (column) => setFilter(f.id, { column: column ?? "" }), "column…")}
+                  <Select value={f.op} onValueChange={(v) => v && setFilter(f.id, { op: v as FilterOp })}>
+                    <SelectTrigger size="sm" className="w-36 text-xs">
+                      <SelectValue>{(v: FilterOp) => OP_LABEL[v]}</SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(Object.keys(OP_LABEL) as FilterOp[]).map((op) => (
+                        <SelectItem key={op} value={op}>
+                          {OP_LABEL[op]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {f.op !== "null" && f.op !== "notnull" && (
+                    <Input
+                      value={f.value}
+                      onChange={(e) => setFilter(f.id, { value: e.target.value })}
+                      placeholder={f.op === "in" ? "a, b, c" : "value"}
+                      aria-label="Filter value"
+                      spellCheck={false}
+                      autoCapitalize="off"
+                      className="h-7 w-48 font-mono text-xs"
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => change({ filters: state.filters.filter((x) => x.id !== f.id) })}
+                    aria-label="Remove filter"
+                    className="flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              ))}
+              <div className="flex items-center gap-3">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() =>
+                    change({ filters: [...state.filters, { id: nextId.current++, column: "", op: "eq", value: "" }] })
+                  }
+                >
+                  <Plus /> Add filter
+                </Button>
+                {state.filters.length > 1 && (
+                  <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                    Match
+                    <BuilderChip on={!state.any} onClick={() => change({ any: false })}>
+                      all
+                    </BuilderChip>
+                    <BuilderChip on={state.any} onClick={() => change({ any: true })}>
+                      any
+                    </BuilderChip>
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex gap-3">
+            <span className={builderLabel}>Sort by</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {columnSelect(state.sort, (sort) => change({ sort }), "nothing")}
+              {state.sort && (
+                <>
+                  <BuilderChip on={!state.descending} onClick={() => change({ descending: false })}>
+                    A → Z
+                  </BuilderChip>
+                  <BuilderChip on={state.descending} onClick={() => change({ descending: true })}>
+                    Z → A
+                  </BuilderChip>
+                </>
+              )}
+              <span className="ml-4 text-xs text-muted-foreground">Limit</span>
+              <Input
+                value={state.limit}
+                onChange={(e) => change({ limit: e.target.value.replace(/\D/g, "") })}
+                inputMode="numeric"
+                placeholder="none"
+                aria-label="Row limit"
+                className="h-7 w-20 font-mono text-xs"
+              />
+            </div>
+          </div>
+        </>
+      )}
+      {table && !columns && !error && <Skeleton className="h-16" />}
+    </div>
+  );
+}
+
+function BuilderChip({
+  on,
+  onClick,
+  title,
+  children,
+}: {
+  on: boolean;
+  onClick: () => void;
+  title?: string;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      aria-pressed={on}
+      className={cn(
+        "rounded border px-1.5 py-0.5 font-mono text-[11px] leading-4",
+        on
+          ? "border-[#338ced]/60 bg-[#338ced]/15 text-foreground"
+          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+      )}
+    >
+      {children}
+    </button>
   );
 }

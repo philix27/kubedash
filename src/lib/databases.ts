@@ -116,6 +116,9 @@ export const listDatabases = (id: number) => invoke<DatabaseInfo[]>("list_databa
 export const listDbTables = (id: number, database: string) =>
   invoke<TableInfo[]>("list_db_tables", { id, database });
 
+export const dbTableColumns = (id: number, database: string, schema: string, table: string) =>
+  invoke<ColumnInfo[]>("db_table_columns", { id, database, schema, table });
+
 export const dbTablePreview = (id: number, database: string, schema: string, table: string, limit = 100) =>
   invoke<TablePreview>("db_table_preview", { id, database, schema, table, limit });
 
