@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useState, type ComponentType, type MouseEvent, type ReactElement } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactElement,
+} from "react";
 import { toast } from "sonner";
 import { ask } from "@tauri-apps/plugin-dialog";
 import {
@@ -6,20 +16,22 @@ import {
   Boxes,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Database,
   EllipsisVertical,
   FileSliders,
   HardDrive,
   LayoutDashboard,
-  Layers,
   ListChecks,
   LogOut,
   Network,
   Pencil,
   Plus,
   RefreshCw,
+  Rows2,
   ScrollText,
   Share2,
+  Square,
   SquarePlus,
   Trash2,
 } from "lucide-react";
@@ -115,7 +127,6 @@ const NAV: { section: string | null; items: NavItem[] }[] = [
     section: "Workloads",
     items: [
       { id: "pods", label: "Pods", icon: Box },
-      { id: "deployments", label: "Deployments", icon: Layers },
       { id: "sets", label: "Sets", icon: Boxes },
       { id: "jobs", label: "Jobs", icon: ListChecks },
     ],
@@ -142,13 +153,119 @@ type TabContent =
   | { kind: "view"; view: ViewId; pod?: PodRef }
   | { kind: "database"; connectionId: number };
 
+/** The content area is one pane, or two side by side / stacked. */
+type PaneId = "a" | "b";
+type SplitDirection = "row" | "column";
+
 interface Tab {
   id: string;
   content: TabContent;
+  /** The pane whose tab bar holds this tab. */
+  pane: PaneId;
 }
 
+/**
+ * Tabs and how they are laid out. Tabs live in one flat list whatever pane
+ * they are in, and are drawn in one container positioned over their pane, so
+ * splitting, unsplitting or resizing never remounts a tab's content.
+ */
+interface Layout {
+  tabs: Tab[];
+  /** Panes on screen, first one left / top. One entry when not split. */
+  panes: PaneId[];
+  /** Selected tab of each pane. */
+  active: Partial<Record<PaneId, string>>;
+  /** The pane the sidebar acts on. */
+  focused: PaneId;
+  direction: SplitDirection;
+  /** Share of the space the first pane takes when split. */
+  ratio: number;
+}
+
+const MIN_RATIO = 0.2;
+const TAB_BAR_HEIGHT = "2.5rem";
+
 let nextTabId = 0;
-const newTab = (content: TabContent): Tab => ({ id: `tab-${++nextTabId}`, content });
+const newTab = (content: TabContent, pane: PaneId): Tab => ({ id: `tab-${++nextTabId}`, content, pane });
+
+const paneTabs = (l: Layout, pane: PaneId) => l.tabs.filter((t) => t.pane === pane);
+const activeTab = (l: Layout, pane: PaneId) =>
+  l.tabs.find((t) => t.pane === pane && t.id === l.active[pane]) ?? paneTabs(l, pane)[0];
+
+/** Where a pane sits in the content area, as CSS percentages. */
+function paneRect(l: Layout, pane: PaneId): { left: number; top: number; width: number; height: number } {
+  if (l.panes.length < 2) return { left: 0, top: 0, width: 100, height: 100 };
+  const first = l.panes[0] === pane;
+  const start = first ? 0 : l.ratio * 100;
+  const size = first ? l.ratio * 100 : (1 - l.ratio) * 100;
+  return l.direction === "row"
+    ? { left: start, top: 0, width: size, height: 100 }
+    : { left: 0, top: start, width: 100, height: size };
+}
+
+/**
+ * Splits the content area in two. Clicking splits side by side (or goes back
+ * to one pane when already split); hovering offers the other arrangements.
+ */
+function SplitButton({
+  isSplit,
+  direction,
+  onSplit,
+  onUnsplit,
+}: {
+  isSplit: boolean;
+  direction: SplitDirection;
+  onSplit: (direction: SplitDirection) => void;
+  onUnsplit: () => void;
+}) {
+  const option = (label: string, Icon: ComponentType<{ className?: string }>, selected: boolean, onClick: () => void) => (
+    <button
+      type="button"
+      role="menuitemradio"
+      aria-checked={selected}
+      onClick={(e) => {
+        onClick();
+        // Let go of focus so the menu closes once the pointer leaves.
+        e.currentTarget.blur();
+      }}
+      className={cn(
+        "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs whitespace-nowrap hover:bg-muted",
+        selected && "bg-muted font-medium",
+      )}
+    >
+      <Icon className="size-3.5 shrink-0" />
+      {label}
+    </button>
+  );
+  return (
+    <div className="group/split relative mb-1">
+      <button
+        type="button"
+        onClick={() => (isSplit ? onUnsplit() : onSplit("row"))}
+        aria-label={isSplit ? "Back to a single view" : "Split the view"}
+        aria-pressed={isSplit}
+        className={cn(
+          "flex size-7 items-center justify-center rounded-md border bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
+          isSplit && "text-foreground",
+        )}
+      >
+        {isSplit && direction === "column" ? <Rows2 className="size-3.5" /> : <Columns2 className="size-3.5" />}
+      </button>
+      {/* Shown on hover and while focus is inside; pt-1 bridges the gap so the pointer can reach it. */}
+      <div
+        role="menu"
+        aria-label="Split the view"
+        className="invisible absolute top-full right-0 z-40 pt-1 opacity-0 transition-opacity group-focus-within/split:visible group-focus-within/split:opacity-100 group-hover/split:visible group-hover/split:opacity-100"
+      >
+        <div className="rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg">
+          {option("Split left / right", Columns2, isSplit && direction === "row", () => onSplit("row"))}
+          {option("Split up / down", Rows2, isSplit && direction === "column", () => onSplit("column"))}
+          {option("Single view", Square, !isSplit, onUnsplit)}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /** ⌘/Ctrl-click or middle-click opens in a new tab. */
 const wantsNewTab = (e: MouseEvent) => e.metaKey || e.ctrlKey || e.button === 1;
@@ -209,23 +326,35 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [namespaces.data]);
 
-  // --- Tabs ---------------------------------------------------------------
-  const [tabs, setTabs] = useState<Tab[]>(() => [newTab({ kind: "view", view: "overview" })]);
-  const [activeId, setActiveId] = useState(() => tabs[0].id);
-  const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
+  // --- Tabs and panes -----------------------------------------------------
+  const [layout, setLayout] = useState<Layout>(() => {
+    const first = newTab({ kind: "view", view: "overview" }, "a");
+    return { tabs: [first], panes: ["a"], active: { a: first.id }, focused: "a", direction: "row", ratio: 0.5 };
+  });
+  const { tabs } = layout;
+  const isSplit = layout.panes.length > 1;
+  const focused = layout.panes.includes(layout.focused) ? layout.focused : layout.panes[0];
+  /** The tab the sidebar reflects and acts on: the focused pane's selected one. */
+  const active = activeTab(layout, focused);
 
-  /** Adds a tab right after the active one and switches to it. */
-  const openTab = useCallback(
-    (content: TabContent) => {
-      const tab = newTab(content);
-      setTabs((ts) => {
-        const at = ts.findIndex((t) => t.id === activeId);
-        return [...ts.slice(0, at + 1), tab, ...ts.slice(at + 1)];
-      });
-      setActiveId(tab.id);
-    },
-    [activeId],
-  );
+  const focusPane = (pane: PaneId) => setLayout((l) => (l.focused === pane ? l : { ...l, focused: pane }));
+  const selectTab = (pane: PaneId, id: string) =>
+    setLayout((l) => ({ ...l, focused: pane, active: { ...l.active, [pane]: id } }));
+
+  /** Adds a tab right after the pane's selected one and switches to it. */
+  const openTab = useCallback((content: TabContent, inPane?: PaneId) => {
+    setLayout((l) => {
+      const pane = inPane ?? (l.panes.includes(l.focused) ? l.focused : l.panes[0]);
+      const tab = newTab(content, pane);
+      const at = l.tabs.findIndex((t) => t.id === activeTab(l, pane)?.id);
+      return {
+        ...l,
+        tabs: [...l.tabs.slice(0, at + 1), tab, ...l.tabs.slice(at + 1)],
+        active: { ...l.active, [pane]: tab.id },
+        focused: pane,
+      };
+    });
+  }, []);
 
   /** Shows `content` in the active tab (a database tab is never replaced). */
   function navigate(content: TabContent, inNewTab = false) {
@@ -233,24 +362,88 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
       openTab(content);
       return;
     }
-    setTabs((ts) => ts.map((t) => (t.id === active.id ? { ...t, content } : t)));
+    setLayout((l) => ({ ...l, tabs: l.tabs.map((t) => (t.id === active.id ? { ...t, content } : t)) }));
   }
 
   function closeTab(id: string) {
-    const index = tabs.findIndex((t) => t.id === id);
-    const closing = tabs[index];
+    const closing = tabs.find((t) => t.id === id);
     if (!closing) return;
-    let rest = tabs.filter((t) => t.id !== id);
-    if (rest.length === 0) rest = [newTab({ kind: "view", view: "overview" })];
-    setTabs(rest);
-    if (id === activeId) setActiveId((rest[index] ?? rest[index - 1] ?? rest[0]).id);
+    setLayout((l) => {
+      const pane = closing.pane;
+      const mine = paneTabs(l, pane);
+      const index = mine.findIndex((t) => t.id === id);
+      if (index === -1) return l;
+      const rest = l.tabs.filter((t) => t.id !== id);
+      if (mine.length > 1) {
+        const next = l.active[pane] === id ? (mine[index + 1] ?? mine[index - 1]).id : l.active[pane];
+        return { ...l, tabs: rest, active: { ...l.active, [pane]: next } };
+      }
+      // The pane's last tab: a split pane goes away, a lone pane starts over.
+      if (l.panes.length > 1) {
+        const other = l.panes.find((p) => p !== pane)!;
+        return { ...l, tabs: rest, panes: [other], focused: other };
+      }
+      const fresh = newTab({ kind: "view", view: "overview" }, pane);
+      return { ...l, tabs: [fresh], active: { ...l.active, [pane]: fresh.id } };
+    });
     // Last tab of a database: drop its session and tunnel.
+    const content = closing.content;
     if (
-      closing.content.kind === "database" &&
-      !rest.some((t) => t.content.kind === "database" && t.content.connectionId === (closing.content as { connectionId: number }).connectionId)
+      content.kind === "database" &&
+      !tabs.some((t) => t.id !== id && t.content.kind === "database" && t.content.connectionId === content.connectionId)
     ) {
-      closeDatabase(closing.content.connectionId).catch(() => {});
+      closeDatabase(content.connectionId).catch(() => {});
     }
+  }
+
+  /** Splits the content area, or turns an existing split the other way. */
+  function split(direction: SplitDirection) {
+    setLayout((l) => {
+      if (l.panes.length > 1) return { ...l, direction };
+      const from = l.panes[0];
+      const pane: PaneId = from === "a" ? "b" : "a";
+      // The new pane starts on what is open now, so the two can be compared.
+      // A database is open in one tab only, so that starts on the overview.
+      const current = activeTab(l, from).content;
+      const tab = newTab(current.kind === "view" ? { ...current } : { kind: "view", view: "overview" }, pane);
+      return {
+        ...l,
+        tabs: [...l.tabs, tab],
+        panes: [from, pane],
+        active: { ...l.active, [pane]: tab.id },
+        focused: pane,
+        direction,
+        ratio: 0.5,
+      };
+    });
+  }
+
+  /** Back to one pane, keeping every tab. */
+  function unsplit() {
+    setLayout((l) => {
+      if (l.panes.length < 2) return l;
+      const [keep, drop] = l.panes;
+      const selected = activeTab(l, l.panes.includes(l.focused) ? l.focused : keep).id;
+      return {
+        ...l,
+        tabs: [...paneTabs(l, keep), ...paneTabs(l, drop).map((t) => ({ ...t, pane: keep }))],
+        panes: [keep],
+        active: { ...l.active, [keep]: selected },
+        focused: keep,
+      };
+    });
+  }
+
+  // Dragging the divider between two panes.
+  const paneArea = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState(false);
+  function dragDivider(e: ReactPointerEvent<HTMLDivElement>) {
+    const area = paneArea.current?.getBoundingClientRect();
+    if (!area) return;
+    const share =
+      layout.direction === "row" ? (e.clientX - area.left) / area.width : (e.clientY - area.top) / area.height;
+    const ratio = Math.min(1 - MIN_RATIO, Math.max(MIN_RATIO, share));
+    setLayout((l) => (l.ratio === ratio ? l : { ...l, ratio }));
   }
 
   // --- Databases ----------------------------------------------------------
@@ -280,7 +473,7 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
 
   function openDatabaseTab(c: DbConnection) {
     const existing = tabs.find((t) => t.content.kind === "database" && t.content.connectionId === c.id);
-    if (existing) setActiveId(existing.id);
+    if (existing) selectTab(existing.pane, existing.id);
     else openTab({ kind: "database", connectionId: c.id });
   }
 
@@ -335,7 +528,7 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
 
   /** Updates one tab's content in place. */
   function setTabContent(id: string, next: TabContent) {
-    setTabs((ts) => ts.map((t) => (t.id === id ? { ...t, content: next } : t)));
+    setLayout((l) => ({ ...l, tabs: l.tabs.map((t) => (t.id === id ? { ...t, content: next } : t)) }));
   }
 
   function renderTab(tab: Tab, isActive: boolean) {
@@ -364,20 +557,32 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
               <OverviewView />
             ) : c.view === "logs" ? (
               <LogsView namespace={ns} />
+            ) : c.view === "pods" ? (
+              // Built here, not in RESOURCE_TABS: a pod row opens in this tab.
+              <ResourceTabsView
+                namespace={ns}
+                tabs={[
+                  {
+                    id: "pods",
+                    label: "Pods",
+                    render: (namespace) => (
+                      <ResourceView
+                        kind="pods"
+                        namespace={namespace}
+                        onSelect={(p) =>
+                          p.metadata?.name && setPod({ namespace: p.metadata.namespace ?? "default", name: p.metadata.name })
+                        }
+                        rowActions={(p) => <PodActions pod={p as Pod} variant="menu" />}
+                      />
+                    ),
+                  },
+                  { kind: "deployments", label: "Deployments" },
+                ]}
+              />
             ) : RESOURCE_TABS[c.view] ? (
               <ResourceTabsView tabs={RESOURCE_TABS[c.view]!} namespace={ns} />
             ) : (
-              <ResourceView
-                kind={c.view as ResourceKind}
-                namespace={ns}
-                onSelect={
-                  c.view === "pods"
-                    ? (p) =>
-                        p.metadata?.name && setPod({ namespace: p.metadata.namespace ?? "default", name: p.metadata.name })
-                    : undefined
-                }
-                rowActions={c.view === "pods" ? (p) => <PodActions pod={p as Pod} variant="menu" /> : undefined}
-              />
+              <ResourceView kind={c.view as ResourceKind} namespace={ns} />
             )}
           </div>
           </TabActiveContext.Provider>
@@ -588,40 +793,112 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
       </div>
 
       <main className="flex min-w-0 flex-1 flex-col">
-        <TabBar
-          tabs={tabs.map(tabItem)}
-          activeId={active.id}
-          onSelect={setActiveId}
-          onClose={closeTab}
-          onNew={() => openTab({ kind: "view", view: "overview" })}
-          trailing={
-            <NamespaceSwitcher
-              value={ns ?? null}
-              namespaces={namespaces.data}
-              loading={namespaces.loading}
-              onSelect={(n) => selectNamespace(n ?? ALL)}
-            />
-          }
-        />
+        <div ref={paneArea} className={cn("relative min-h-0 flex-1", dragging && "select-none")}>
+          {/* One tab bar per pane, laid over the top of its pane. */}
+          {layout.panes.map((pane, index) => {
+            const rect = paneRect(layout, pane);
+            // The namespace and split controls sit at the top right of the window.
+            const topRight = !isSplit || (layout.direction === "row" ? index === 1 : index === 0);
+            return (
+              <div
+                key={pane}
+                // Above the tab panels, so the split menu can drop over them.
+                className={cn("absolute z-30", isSplit && index === 1 && (layout.direction === "row" ? "border-l" : "border-t"))}
+                style={{ left: `${rect.left}%`, top: `${rect.top}%`, width: `${rect.width}%`, height: TAB_BAR_HEIGHT }}
+                onPointerDownCapture={() => focusPane(pane)}
+              >
+                <TabBar
+                  tabs={paneTabs(layout, pane).map(tabItem)}
+                  activeId={activeTab(layout, pane).id}
+                  dimmed={isSplit && pane !== focused}
+                  onSelect={(id) => selectTab(pane, id)}
+                  onClose={closeTab}
+                  onNew={() => openTab({ kind: "view", view: "overview" }, pane)}
+                  trailing={
+                    topRight && (
+                      <>
+                        <SplitButton isSplit={isSplit} direction={layout.direction} onSplit={split} onUnsplit={unsplit} />
+                        <NamespaceSwitcher
+                          value={ns ?? null}
+                          namespaces={namespaces.data}
+                          loading={namespaces.loading}
+                          onSelect={(n) => selectNamespace(n ?? ALL)}
+                        />
+                      </>
+                    )
+                  }
+                />
+              </div>
+            );
+          })}
 
-        {/* Every tab stays mounted so it resumes where it was left; only the
-            active one is visible. Hidden tabs keep their layout (and so their
-            scroll positions) and pause polling via TabActiveContext. */}
-        <div className="relative min-h-0 flex-1">
+          {/* Every tab stays mounted so it resumes where it was left; only each
+              pane's selected one is visible. Hidden tabs keep their layout (and
+              so their scroll positions) and pause polling via TabActiveContext.
+              Tabs are positioned over their pane instead of nested in it, so
+              changing the split never remounts them. */}
           {tabs.map((tab) => {
-            const isActive = tab.id === active.id;
+            const isActive = activeTab(layout, tab.pane).id === tab.id;
+            const rect = paneRect(layout, tab.pane);
+            const second = isSplit && layout.panes[1] === tab.pane;
             return (
               <div
                 key={tab.id}
                 role="tabpanel"
                 aria-hidden={!isActive}
                 inert={!isActive}
-                className={cn("absolute inset-0 flex flex-col", !isActive && "invisible")}
+                className={cn(
+                  "absolute flex flex-col",
+                  !isActive && "invisible",
+                  second && layout.direction === "row" && "border-l",
+                  // While the divider moves, the pointer must not land in a pane.
+                  dragging && "pointer-events-none",
+                )}
+                style={{
+                  left: `${rect.left}%`,
+                  width: `${rect.width}%`,
+                  top: `calc(${rect.top}% + ${TAB_BAR_HEIGHT})`,
+                  height: `calc(${rect.height}% - ${TAB_BAR_HEIGHT})`,
+                }}
+                onPointerDownCapture={() => focusPane(tab.pane)}
               >
                 <TabActiveContext.Provider value={isActive}>{renderTab(tab, isActive)}</TabActiveContext.Provider>
               </div>
             );
           })}
+
+          {isSplit && (
+            <div
+              role="separator"
+              aria-orientation={layout.direction === "row" ? "vertical" : "horizontal"}
+              aria-label="Resize panes"
+              title="Drag to resize. Double-click to make both panes equal."
+              className={cn(
+                "group/divider absolute z-20 touch-none",
+                layout.direction === "row"
+                  ? "top-0 h-full w-2 -translate-x-1/2 cursor-col-resize"
+                  : "left-0 h-2 w-full -translate-y-1/2 cursor-row-resize",
+              )}
+              style={layout.direction === "row" ? { left: `${layout.ratio * 100}%` } : { top: `${layout.ratio * 100}%` }}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDragging(true);
+              }}
+              onPointerMove={(e) => dragging && dragDivider(e)}
+              onPointerUp={() => setDragging(false)}
+              onPointerCancel={() => setDragging(false)}
+              onDoubleClick={() => setLayout((l) => ({ ...l, ratio: 0.5 }))}
+            >
+              <span
+                className={cn(
+                  "absolute bg-[#338ced] opacity-0 transition-opacity group-hover/divider:opacity-100",
+                  dragging && "opacity-100",
+                  layout.direction === "row" ? "inset-y-0 left-1/2 w-0.5 -translate-x-1/2" : "inset-x-0 top-1/2 h-0.5 -translate-y-1/2",
+                )}
+              />
+            </div>
+          )}
         </div>
       </main>
 

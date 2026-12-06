@@ -21,6 +21,7 @@ export function TabBar({
   onClose,
   onNew,
   trailing,
+  dimmed = false,
 }: {
   tabs: TabBarItem[];
   activeId: string;
@@ -29,6 +30,8 @@ export function TabBar({
   onNew: () => void;
   /** Shown at the far right, after the tabs. */
   trailing?: ReactNode;
+  /** This bar's pane is not the focused one: the active tab's line is grey. */
+  dimmed?: boolean;
 }) {
   const strip = useRef<HTMLDivElement>(null);
 
@@ -82,7 +85,12 @@ export function TabBar({
                   : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
               )}
             >
-              {active && <span className="absolute inset-x-2 bottom-0 z-10 h-0.5 rounded-t bg-[#338ced]" aria-hidden />}
+              {active && (
+                <span
+                  className={cn("absolute inset-x-2 bottom-0 z-10 h-0.5 rounded-t", dimmed ? "bg-muted-foreground/40" : "bg-[#338ced]")}
+                  aria-hidden
+                />
+              )}
               <tab.icon className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1 truncate">{tab.label}</span>
               <button
@@ -113,7 +121,7 @@ export function TabBar({
       >
         <Plus className="size-4" />
       </button>
-      {trailing && <div className="ml-auto flex shrink-0 items-end pr-2 pl-3">{trailing}</div>}
+      {trailing && <div className="ml-auto flex shrink-0 items-end gap-1.5 pr-2 pl-3">{trailing}</div>}
     </div>
   );
 }
