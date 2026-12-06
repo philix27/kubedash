@@ -10,14 +10,18 @@ export interface Settings {
   showDatabases: boolean;
 }
 
-export type ThemeId = "light" | "paper" | "dark" | "midnight";
+export type ThemeId = "light" | "paper" | "dark" | "dim" | "midnight" | "forest" | "plum" | "mocha";
 export type FontId = "geist" | "inter" | "system" | "jetbrains";
 
 export const THEMES: { id: ThemeId; label: string; hint: string; dark: boolean; swatch: [string, string, string] }[] = [
   { id: "light", label: "Light", hint: "Bright white", dark: false, swatch: ["#ffffff", "#f5f5f5", "#171717"] },
   { id: "paper", label: "Paper", hint: "Warm, easy on the eyes", dark: false, swatch: ["#f4efe6", "#e9e2d5", "#4a4034"] },
   { id: "dark", label: "Dark", hint: "Neutral black", dark: true, swatch: ["#0a0a0a", "#262626", "#fafafa"] },
+  { id: "dim", label: "Dim", hint: "Charcoal, low contrast", dark: true, swatch: ["#202124", "#3a3b3f", "#e2e3e6"] },
   { id: "midnight", label: "Midnight", hint: "Soft blue-grey", dark: true, swatch: ["#151b28", "#283044", "#dfe4ee"] },
+  { id: "forest", label: "Forest", hint: "Deep green", dark: true, swatch: ["#111c16", "#22382c", "#dde8e1"] },
+  { id: "plum", label: "Plum", hint: "Muted purple", dark: true, swatch: ["#1c1420", "#38283f", "#e8dfec"] },
+  { id: "mocha", label: "Mocha", hint: "Warm coffee brown", dark: true, swatch: ["#1e1813", "#3a2f25", "#ebe3d8"] },
 ];
 
 export const FONTS: { id: FontId; label: string; family: string }[] = [
@@ -74,6 +78,13 @@ const listeners = new Set<() => void>();
 /** Call once before the first render so the app doesn't flash the defaults. */
 export function initSettings() {
   apply(current);
+  // Settings changed in another window of the app apply here too.
+  window.addEventListener("storage", (e) => {
+    if (e.key !== KEY) return;
+    current = load();
+    apply(current);
+    listeners.forEach((l) => l());
+  });
 }
 
 export function updateSettings(patch: Partial<Settings>) {
