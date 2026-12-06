@@ -61,12 +61,23 @@ export interface DbSessionInfo {
   user: string;
 }
 
+/** A database on the connected server. */
+export interface DatabaseInfo {
+  name: string;
+  /** One of the server's own databases (MySQL's `mysql`, `sys`, …). */
+  system: boolean;
+  /** False when this user may not connect to it. */
+  accessible: boolean;
+}
+
 export interface TableInfo {
   schema: string;
   name: string;
   kind: string;
   rows: number | null;
   sizeBytes: number | null;
+  /** Number of columns. */
+  columns: number | null;
 }
 
 export interface ColumnInfo {
@@ -98,10 +109,49 @@ export const openDatabase = (id: number) => invoke<DbSessionInfo>("open_database
 
 export const closeDatabase = (id: number) => invoke<void>("close_database", { id });
 
-export const listDbTables = (id: number) => invoke<TableInfo[]>("list_db_tables", { id });
+/** Every database on the server of an open connection. */
+export const listDatabases = (id: number) => invoke<DatabaseInfo[]>("list_databases", { id });
 
-export const dbTablePreview = (id: number, schema: string, table: string, limit = 100) =>
-  invoke<TablePreview>("db_table_preview", { id, schema, table, limit });
+/** Tables of one database. For MySQL each table's `schema` is the database. */
+export const listDbTables = (id: number, database: string) =>
+  invoke<TableInfo[]>("list_db_tables", { id, database });
+
+export const dbTablePreview = (id: number, database: string, schema: string, table: string, limit = 100) =>
+  invoke<TablePreview>("db_table_preview", { id, database, schema, table, limit });
+
+/** What the server knows about a table beyond its columns; null where it doesn't apply. */
+export interface TableDetails {
+  owner: string | null;
+  engine: string | null;
+  collation: string | null;
+  dataBytes: number | null;
+  indexBytes: number | null;
+  indexes: number | null;
+  comment: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  analyzedAt: string | null;
+  vacuumedAt: string | null;
+  autoIncrement: number | null;
+}
+
+export const dbTableDetails = (id: number, database: string, schema: string, table: string) =>
+  invoke<TableDetails>("db_table_details", { id, database, schema, table });
+
+/** What one statement from the query editor returned. */
+export interface QueryOutput {
+  columns: string[];
+  /** Values as the server prints them; null is NULL. */
+  rows: (string | null)[][];
+  truncated: boolean;
+  /** For statements that return no rows. */
+  rowsAffected: number | null;
+  elapsedMs: number;
+}
+
+/** Runs one statement, read-only, in `database` (null: the connection's own). */
+export const dbRunQuery = (id: number, database: string | null, sql: string) =>
+  invoke<QueryOutput>("db_run_query", { id, database, sql });
 
 /** Hosts that are the SSH host itself, where the tunnel already covers the whole path. */
 export const isLocalHost = (host: string) => ["localhost", "127.0.0.1", "::1", ""].includes(host.trim().toLowerCase());

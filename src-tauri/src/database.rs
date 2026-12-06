@@ -3,10 +3,17 @@
 //! Connection details are saved per SSH credential in SQLite; passwords go to
 //! the Keychain. A database is reached through the cluster's SSH session: a
 //! local port is forwarded to the database's host:port or Unix socket *as seen
-//! from the SSH host*. Sessions are read-only: the app only lists tables and
-//! previews rows.
+//! from the SSH host*. Sessions are read-only: the app lists the server's
+//! databases and their tables, previews rows, and runs the user's own queries
+//! one statement at a time inside read-only transactions.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use futures::StreamExt;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -14,7 +21,7 @@ use serde_json::Value;
 use sqlx::{
     mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlSslMode},
     postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode},
-    Executor, Row as _,
+    Column as _, Executor, Row as _,
 };
 use tauri::State;
 use tokio::sync::Mutex;
@@ -30,6 +37,10 @@ use crate::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Most rows a preview returns.
 const MAX_PREVIEW_ROWS: u32 = 500;
+/// How long an unused connection to a database stays open.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Most rows the query editor shows for one statement.
+const MAX_QUERY_ROWS: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -347,19 +358,10 @@ pub async fn delete_db_connection(
 // Sessions
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+/// A pool to read one database with.
 enum Pool {
     Postgres(PgPool),
     Mysql(MySqlPool),
-}
-
-impl Pool {
-    async fn close(&self) {
-        match self {
-            Pool::Postgres(p) => p.close().await,
-            Pool::Mysql(p) => p.close().await,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -373,11 +375,70 @@ pub struct DbSessionInfo {
     pub user: String,
 }
 
+/// The server side of a session.
+enum Backend {
+    /// A Postgres connection is bound to one database, so each database that
+    /// is browsed gets its own small pool, opened on first use.
+    Postgres {
+        /// Options of the first connection; reused with another database name.
+        opts: PgConnectOptions,
+        pools: Mutex<HashMap<String, PgPool>>,
+    },
+    /// One MySQL connection reaches every database on the server.
+    Mysql(MySqlPool),
+}
+
 struct DbSession {
-    pool: Pool,
+    backend: Backend,
     /// Stops and removes itself when the session is dropped.
     _tunnel: UnixTunnel,
     info: DbSessionInfo,
+}
+
+impl DbSession {
+    /// A pool that can read `database`.
+    async fn pool(&self, database: &str) -> AppResult<Pool> {
+        match &self.backend {
+            Backend::Mysql(pool) => Ok(Pool::Mysql(pool.clone())),
+            Backend::Postgres { opts, pools } => {
+                if database.is_empty() {
+                    return Err(AppError::Invalid("Database name is required".into()));
+                }
+                let mut pools = pools.lock().await;
+                if let Some(pool) = pools.get(database) {
+                    return Ok(Pool::Postgres(pool.clone()));
+                }
+                let pool = pg_pool(opts.clone().database(database)).await?;
+                pools.insert(database.to_string(), pool.clone());
+                Ok(Pool::Postgres(pool))
+            }
+        }
+    }
+
+    /// A pool for questions about the server as a whole.
+    async fn server_pool(&self) -> AppResult<Pool> {
+        self.pool(self.info.database.as_deref().unwrap_or_default()).await
+    }
+}
+
+/// A small read-only Postgres pool. Connections are dropped when unused, so
+/// databases that were only looked at once don't hold server connections.
+async fn pg_pool(opts: PgConnectOptions) -> AppResult<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .min_connections(0)
+        .idle_timeout(IDLE_TIMEOUT)
+        .acquire_timeout(CONNECT_TIMEOUT)
+        .after_connect(|c, _| {
+            Box::pin(async move {
+                c.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; SET statement_timeout = '30s'")
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(opts)
+        .await?;
+    Ok(pool)
 }
 
 /// Open database sessions, keyed by saved connection id.
@@ -411,7 +472,15 @@ impl DbSessions {
 
 async fn shutdown(s: &DbSession) {
     // The tunnel goes when the last reference to the session is dropped.
-    s.pool.close().await;
+    match &s.backend {
+        Backend::Mysql(pool) => pool.close().await,
+        Backend::Postgres { pools, .. } => {
+            let pools: Vec<_> = pools.lock().await.drain().map(|(_, p)| p).collect();
+            for pool in pools {
+                pool.close().await;
+            }
+        }
+    }
 }
 
 /// Where the tunnel should lead. A Postgres socket may be given as its
@@ -454,7 +523,7 @@ async fn open(ssh: &SshSession, id: i64, n: &Normalized, password: Option<String
     let tls_host = n.host.clone().unwrap_or_else(|| "localhost".into());
 
     let connected = async {
-        let (pool, info) = match n.engine {
+        let (backend, info) = match n.engine {
             Engine::Postgres => {
                 let mut opts = PgConnectOptions::new_without_pgpass()
                     .host(&tls_host)
@@ -476,29 +545,23 @@ async fn open(ssh: &SshSession, id: i64, n: &Normalized, password: Option<String
                 if let Some(d) = &n.database {
                     opts = opts.database(d);
                 }
-                let pool = PgPoolOptions::new()
-                    .max_connections(2)
-                    .acquire_timeout(CONNECT_TIMEOUT)
-                    .after_connect(|c, _| {
-                        Box::pin(async move {
-                            c.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; SET statement_timeout = '30s'")
-                                .await?;
-                            Ok(())
-                        })
-                    })
-                    .connect_with(opts)
-                    .await?;
+                let pool = pg_pool(opts.clone()).await?;
                 let row = sqlx::query("SELECT current_setting('server_version'), current_database()::text, current_user::text")
                     .fetch_one(&pool)
                     .await?;
+                let database: String = row.try_get(1)?;
                 let info = DbSessionInfo {
                     connection_id: id,
                     engine: n.engine,
                     server_version: format!("PostgreSQL {}", row.try_get::<String, _>(0)?),
-                    database: Some(row.try_get(1)?),
+                    database: Some(database.clone()),
                     user: row.try_get(2)?,
                 };
-                (Pool::Postgres(pool), info)
+                let backend = Backend::Postgres {
+                    opts,
+                    pools: Mutex::new(HashMap::from([(database, pool)])),
+                };
+                (backend, info)
             }
             Engine::Mysql => {
                 let mut opts = MySqlConnectOptions::new()
@@ -543,16 +606,16 @@ async fn open(ssh: &SshSession, id: i64, n: &Normalized, password: Option<String
                     database: row.try_get(1)?,
                     user: row.try_get(2)?,
                 };
-                (Pool::Mysql(pool), info)
+                (Backend::Mysql(pool), info)
             }
         };
-        AppResult::Ok((pool, info))
+        AppResult::Ok((backend, info))
     }
     .await;
 
     // On error the tunnel is dropped here, which stops it.
-    let (pool, info) = connected?;
-    Ok(DbSession { pool, _tunnel: tunnel, info })
+    let (backend, info) = connected?;
+    Ok(DbSession { backend, _tunnel: tunnel, info })
 }
 
 /// Connects a saved database (or returns the session already open).
@@ -634,6 +697,65 @@ pub async fn test_db_connection(
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DatabaseInfo {
+    pub name: String,
+    /// One of the server's own databases (MySQL's `mysql`, `sys`, ...).
+    pub system: bool,
+    /// False when this user may not connect to it.
+    pub accessible: bool,
+}
+
+const MYSQL_SYSTEM_DATABASES: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
+
+/// Every database on the server that this user can see.
+#[tauri::command]
+pub async fn list_databases(sessions: State<'_, DbSessions>, id: i64) -> AppResult<Vec<DatabaseInfo>> {
+    let session = sessions.get(id).await?;
+    databases(session.server_pool().await?).await
+}
+
+async fn databases(pool: Pool) -> AppResult<Vec<DatabaseInfo>> {
+    match pool {
+        Pool::Postgres(pool) => {
+            // Templates are left out: template0 accepts no connections.
+            let rows = sqlx::query(
+                "SELECT datname::text, has_database_privilege(datname, 'CONNECT')
+                 FROM pg_database
+                 WHERE datallowconn AND NOT datistemplate
+                 ORDER BY 1",
+            )
+            .fetch_all(&pool)
+            .await?;
+            rows.iter()
+                .map(|r| {
+                    Ok(DatabaseInfo {
+                        name: r.try_get(0)?,
+                        system: false,
+                        accessible: r.try_get(1)?,
+                    })
+                })
+                .collect()
+        }
+        Pool::Mysql(pool) => {
+            let rows = sqlx::query("SELECT CAST(SCHEMA_NAME AS CHAR) FROM information_schema.SCHEMATA ORDER BY 1")
+                .fetch_all(&pool)
+                .await?;
+            rows.iter()
+                .map(|r| {
+                    let name: String = r.try_get(0)?;
+                    Ok(DatabaseInfo {
+                        system: MYSQL_SYSTEM_DATABASES.contains(&name.to_lowercase().as_str()),
+                        name,
+                        accessible: true,
+                    })
+                })
+                .collect()
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TableInfo {
     pub schema: String,
     pub name: String,
@@ -643,19 +765,29 @@ pub struct TableInfo {
     pub rows: Option<i64>,
     /// Data + indexes, in bytes.
     pub size_bytes: Option<i64>,
+    /// Number of columns.
+    pub columns: Option<i64>,
 }
 
+/// The tables and views of one database. For MySQL a database is a schema,
+/// so every table's `schema` is the database's name.
 #[tauri::command]
-pub async fn list_db_tables(sessions: State<'_, DbSessions>, id: i64) -> AppResult<Vec<TableInfo>> {
+pub async fn list_db_tables(sessions: State<'_, DbSessions>, id: i64, database: String) -> AppResult<Vec<TableInfo>> {
     let session = sessions.get(id).await?;
-    match &session.pool {
+    tables(&session.pool(&database).await?, &database).await
+}
+
+async fn tables(pool: &Pool, database: &str) -> AppResult<Vec<TableInfo>> {
+    match pool {
         Pool::Postgres(pool) => {
             let rows = sqlx::query(
                 "SELECT n.nspname::text, c.relname::text,
                         CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'table' WHEN 'v' THEN 'view'
                              WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table' END,
                         CASE WHEN c.relkind IN ('r','p','m') AND c.reltuples >= 0 THEN c.reltuples::int8 END,
-                        CASE WHEN c.relkind IN ('r','p','m') THEN pg_total_relation_size(c.oid) END
+                        CASE WHEN c.relkind IN ('r','p','m') THEN pg_total_relation_size(c.oid) END,
+                        (SELECT count(*) FROM pg_attribute a
+                          WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                  WHERE c.relkind IN ('r','p','v','m','f')
                    AND NOT c.relispartition
@@ -673,22 +805,26 @@ pub async fn list_db_tables(sessions: State<'_, DbSessions>, id: i64) -> AppResu
                         kind: r.try_get(2)?,
                         rows: r.try_get(3)?,
                         size_bytes: r.try_get(4)?,
+                        columns: r.try_get(5)?,
                     })
                 })
                 .collect()
         }
         Pool::Mysql(pool) => {
             let rows = sqlx::query(
-                "SELECT CAST(TABLE_SCHEMA AS CHAR), CAST(TABLE_NAME AS CHAR),
-                        CAST(CASE TABLE_TYPE WHEN 'BASE TABLE' THEN 'table' WHEN 'VIEW' THEN 'view'
-                             WHEN 'SYSTEM VIEW' THEN 'system view' ELSE LOWER(TABLE_TYPE) END AS CHAR),
-                        CAST(TABLE_ROWS AS SIGNED), CAST(DATA_LENGTH + INDEX_LENGTH AS SIGNED)
-                 FROM information_schema.TABLES
-                 WHERE TABLE_SCHEMA = DATABASE()
-                    OR (DATABASE() IS NULL AND TABLE_SCHEMA NOT IN
-                        ('mysql', 'information_schema', 'performance_schema', 'sys'))
+                "SELECT CAST(t.TABLE_SCHEMA AS CHAR), CAST(t.TABLE_NAME AS CHAR),
+                        CAST(CASE t.TABLE_TYPE WHEN 'BASE TABLE' THEN 'table' WHEN 'VIEW' THEN 'view'
+                             WHEN 'SYSTEM VIEW' THEN 'system view' ELSE LOWER(t.TABLE_TYPE) END AS CHAR),
+                        CAST(t.TABLE_ROWS AS SIGNED), CAST(t.DATA_LENGTH + t.INDEX_LENGTH AS SIGNED),
+                        CAST(c.n AS SIGNED)
+                 FROM information_schema.TABLES t
+                 LEFT JOIN (SELECT TABLE_NAME, COUNT(*) AS n FROM information_schema.COLUMNS
+                            WHERE TABLE_SCHEMA = ? GROUP BY TABLE_NAME) c ON c.TABLE_NAME = t.TABLE_NAME
+                 WHERE t.TABLE_SCHEMA = ?
                  ORDER BY 1, 2",
             )
+            .bind(database)
+            .bind(database)
             .fetch_all(pool)
             .await?;
             rows.iter()
@@ -700,6 +836,7 @@ pub async fn list_db_tables(sessions: State<'_, DbSessions>, id: i64) -> AppResu
                         name: r.try_get(1)?,
                         rows: if is_view { None } else { r.try_get(3)? },
                         size_bytes: if is_view { None } else { r.try_get(4)? },
+                        columns: r.try_get(5)?,
                         kind,
                     })
                 })
@@ -783,11 +920,12 @@ async fn columns(pool: &Pool, schema: &str, table: &str) -> AppResult<Vec<Column
 pub async fn db_table_columns(
     sessions: State<'_, DbSessions>,
     id: i64,
+    database: String,
     schema: String,
     table: String,
 ) -> AppResult<Vec<ColumnInfo>> {
     let session = sessions.get(id).await?;
-    columns(&session.pool, &schema, &table).await
+    columns(&session.pool(&database).await?, &schema, &table).await
 }
 
 #[derive(Debug, Serialize)]
@@ -817,16 +955,18 @@ fn quote_mysql_str(s: &str) -> String {
 pub async fn db_table_preview(
     sessions: State<'_, DbSessions>,
     id: i64,
+    database: String,
     schema: String,
     table: String,
     limit: Option<u32>,
 ) -> AppResult<TablePreview> {
     let session = sessions.get(id).await?;
+    let pool = session.pool(&database).await?;
     let limit = limit.unwrap_or(100).clamp(1, MAX_PREVIEW_ROWS);
     // Also confirms the table exists, so the identifiers below are real names.
-    let cols = columns(&session.pool, &schema, &table).await?;
+    let cols = columns(&pool, &schema, &table).await?;
 
-    let raw: Vec<String> = match &session.pool {
+    let raw: Vec<String> = match &pool {
         Pool::Postgres(pool) => {
             let sql = format!(
                 "SELECT row_to_json(t)::text FROM (SELECT * FROM {}.{} LIMIT $1) t",
@@ -863,6 +1003,320 @@ pub async fn db_table_preview(
         rows,
         truncated,
     })
+}
+
+/// What the server knows about one table beyond its columns. Fields that an
+/// engine or a kind of object doesn't have are None.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableDetails {
+    /// Role that owns it (Postgres).
+    pub owner: Option<String>,
+    /// Storage engine (MySQL).
+    pub engine: Option<String>,
+    pub collation: Option<String>,
+    pub data_bytes: Option<i64>,
+    pub index_bytes: Option<i64>,
+    pub indexes: Option<i64>,
+    pub comment: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub analyzed_at: Option<String>,
+    pub vacuumed_at: Option<String>,
+    /// Next AUTO_INCREMENT value (MySQL).
+    pub auto_increment: Option<i64>,
+}
+
+async fn table_details(pool: &Pool, schema: &str, table: &str) -> AppResult<TableDetails> {
+    let not_found = || AppError::NotFound(format!("table {schema}.{table}"));
+    match pool {
+        Pool::Postgres(pool) => {
+            let r = sqlx::query(
+                "SELECT pg_get_userbyid(c.relowner)::text,
+                        CASE WHEN c.relkind IN ('r','p','m') THEN pg_table_size(c.oid) END,
+                        CASE WHEN c.relkind IN ('r','p','m') THEN pg_indexes_size(c.oid) END,
+                        (SELECT count(*) FROM pg_index i WHERE i.indrelid = c.oid),
+                        obj_description(c.oid, 'pg_class'),
+                        to_char(GREATEST(s.last_analyze, s.last_autoanalyze), 'YYYY-MM-DD HH24:MI:SS TZ'),
+                        to_char(GREATEST(s.last_vacuum, s.last_autovacuum), 'YYYY-MM-DD HH24:MI:SS TZ')
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid
+                 WHERE n.nspname = $1 AND c.relname = $2",
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(not_found)?;
+            Ok(TableDetails {
+                owner: r.try_get(0)?,
+                data_bytes: r.try_get(1)?,
+                index_bytes: r.try_get(2)?,
+                indexes: r.try_get(3)?,
+                comment: r.try_get(4)?,
+                analyzed_at: r.try_get(5)?,
+                vacuumed_at: r.try_get(6)?,
+                ..Default::default()
+            })
+        }
+        Pool::Mysql(pool) => {
+            let r = sqlx::query(
+                "SELECT CAST(t.ENGINE AS CHAR), CAST(t.TABLE_COLLATION AS CHAR),
+                        CAST(t.DATA_LENGTH AS SIGNED), CAST(t.INDEX_LENGTH AS SIGNED),
+                        (SELECT COUNT(DISTINCT s.INDEX_NAME) FROM information_schema.STATISTICS s
+                          WHERE s.TABLE_SCHEMA = t.TABLE_SCHEMA AND s.TABLE_NAME = t.TABLE_NAME),
+                        CAST(NULLIF(t.TABLE_COMMENT, '') AS CHAR), CAST(t.CREATE_TIME AS CHAR),
+                        CAST(t.UPDATE_TIME AS CHAR), CAST(t.AUTO_INCREMENT AS SIGNED)
+                 FROM information_schema.TABLES t
+                 WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ?",
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(not_found)?;
+            Ok(TableDetails {
+                engine: r.try_get(0)?,
+                collation: r.try_get(1)?,
+                data_bytes: r.try_get(2)?,
+                index_bytes: r.try_get(3)?,
+                indexes: r.try_get(4)?,
+                comment: r.try_get(5)?,
+                created_at: r.try_get(6)?,
+                updated_at: r.try_get(7)?,
+                auto_increment: r.try_get(8)?,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn db_table_details(
+    sessions: State<'_, DbSessions>,
+    id: i64,
+    database: String,
+    schema: String,
+    table: String,
+) -> AppResult<TableDetails> {
+    let session = sessions.get(id).await?;
+    table_details(&session.pool(&database).await?, &schema, &table).await
+}
+
+// ---------------------------------------------------------------------------
+// Query editor
+// ---------------------------------------------------------------------------
+
+/// What one statement from the query editor returned.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryOutput {
+    pub columns: Vec<String>,
+    /// Values as the server prints them; None is NULL.
+    pub rows: Vec<Vec<Option<String>>>,
+    /// True when the statement returned more rows than are kept.
+    pub truncated: bool,
+    /// For statements that return no rows.
+    pub rows_affected: Option<u64>,
+    pub elapsed_ms: u64,
+}
+
+/// Refuses anything but one statement, so that a statement that lifts the
+/// read-only mode can't be followed by one that writes in the same run.
+/// Text in strings, quoted names and comments is skipped over.
+fn check_single_statement(sql: &str, engine: Engine) -> AppResult<()> {
+    let b = sql.as_bytes();
+    let mysql = engine == Engine::Mysql;
+    let (mut i, mut any, mut ended) = (0, false, false);
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if (c == b'-' && next == Some(b'-')) || (mysql && c == b'#') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && next == Some(b'*') {
+            // MySQL runs the content of /*! ... */, so it can't be skipped.
+            if mysql && b.get(i + 2) == Some(&b'!') {
+                return Err(AppError::Invalid("/*! ... */ comments are not supported here".into()));
+            }
+            // Postgres comments nest.
+            let mut depth = 1;
+            i += 2;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else if !mysql && b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if ended {
+            return Err(AppError::Invalid("Run one statement at a time".into()));
+        } else if c == b';' {
+            ended = true;
+            i += 1;
+        } else if c == b'\'' || c == b'"' || c == b'`' {
+            any = true;
+            // MySQL strings take backslash escapes. Postgres ones only do as
+            // E'...'; reading those as plain strings can only refuse too much.
+            let backslash = mysql && c != b'`';
+            i += 1;
+            while i < b.len() {
+                if backslash && b[i] == b'\\' {
+                    i += 2;
+                } else if b[i] == c {
+                    i += 1;
+                    if b.get(i) != Some(&c) {
+                        break;
+                    }
+                    i += 1; // doubled quote: still inside
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'$' && !mysql {
+            any = true;
+            // $tag$ ... $tag$; anything else ($1) is an ordinary character.
+            let tag_end = b[i + 1..]
+                .iter()
+                .position(|&x| !(x.is_ascii_alphanumeric() || x == b'_' || x >= 0x80))
+                .map(|n| i + 1 + n);
+            match tag_end {
+                Some(end) if b[end] == b'$' => {
+                    let tag = &b[i..=end];
+                    let body = end + 1;
+                    i = match b[body..].windows(tag.len()).position(|w| w == tag) {
+                        Some(n) => body + n + tag.len(),
+                        None => b.len(),
+                    };
+                }
+                _ => i += 1,
+            }
+        } else {
+            any = true;
+            i += 1;
+        }
+    }
+    if !any {
+        return Err(AppError::Invalid("Enter a query".into()));
+    }
+    Ok(())
+}
+
+/// Reads a statement's rows into a `QueryOutput`, stopping at the row limit.
+/// Gives the output and the error that ended it, if any.
+macro_rules! collect_rows {
+    ($conn:expr, $sql:expr, $cell:expr) => {{
+        let mut out = QueryOutput::default();
+        let mut failed: Option<sqlx::Error> = None;
+        let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe($sql)).fetch_many(&mut *$conn);
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(sqlx::Either::Left(done)) => {
+                    out.rows_affected = Some(out.rows_affected.unwrap_or(0) + done.rows_affected());
+                }
+                Ok(sqlx::Either::Right(row)) => {
+                    if out.rows.len() >= MAX_QUERY_ROWS {
+                        out.truncated = true;
+                        break;
+                    }
+                    if out.columns.is_empty() {
+                        out.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                    }
+                    match (0..row.len()).map(|i| $cell(&row, i)).collect::<Result<Vec<_>, sqlx::Error>>() {
+                        Ok(cells) => out.rows.push(cells),
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(stream);
+        if !out.columns.is_empty() {
+            // A SELECT's count is its rows, not rows it changed.
+            out.rows_affected = None;
+        }
+        (out, failed)
+    }};
+}
+
+/// Runs one statement in a read-only transaction that is always rolled back.
+/// `database` is the one the statement runs in (None: the connection's own).
+async fn run_query(pool: &Pool, engine: Engine, database: Option<&str>, sql: String) -> AppResult<QueryOutput> {
+    check_single_statement(&sql, engine)?;
+    let started = Instant::now();
+    // The statement goes over the text protocol, so every value arrives as
+    // the server prints it, whatever its type.
+    let (mut out, failed) = match pool {
+        Pool::Postgres(pool) => {
+            let mut conn = pool.acquire().await?;
+            // Each run starts read-only again, whatever an earlier statement set.
+            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; BEGIN READ ONLY").await?;
+            let (out, failed) = collect_rows!(conn, sql, |row: &sqlx::postgres::PgRow, i: usize| row
+                .try_get_unchecked::<Option<String>, _>(i));
+            if out.truncated {
+                // Closing the connection is what stops the server sending the rest.
+                let _ = sqlx::Connection::close_hard(conn.detach()).await;
+            } else {
+                let _ = conn.execute("ROLLBACK").await;
+            }
+            (out, failed)
+        }
+        Pool::Mysql(pool) => {
+            let mut conn = pool.acquire().await?;
+            conn.execute("SET SESSION TRANSACTION READ ONLY").await?;
+            if let Some(db) = database {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("USE {}", quote_mysql(db))))
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            conn.execute("START TRANSACTION READ ONLY").await?;
+            let (out, failed) = collect_rows!(conn, sql, |row: &sqlx::mysql::MySqlRow, i: usize| row
+                .try_get_unchecked::<Option<Vec<u8>>, _>(i)
+                .map(|v| v.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())));
+            if out.truncated {
+                let _ = sqlx::Connection::close_hard(conn.detach()).await;
+            } else {
+                let _ = conn.execute("ROLLBACK").await;
+            }
+            (out, failed)
+        }
+    };
+    if let Some(e) = failed {
+        return Err(e.into());
+    }
+    out.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(out)
+}
+
+/// The query editor's "Run".
+#[tauri::command]
+pub async fn db_run_query(
+    sessions: State<'_, DbSessions>,
+    id: i64,
+    database: Option<String>,
+    sql: String,
+) -> AppResult<QueryOutput> {
+    let session = sessions.get(id).await?;
+    let database = database.filter(|d| !d.is_empty());
+    let pool = match &database {
+        Some(d) => session.pool(d).await?,
+        None => session.server_pool().await?,
+    };
+    run_query(&pool, session.info.engine, database.as_deref(), sql).await
 }
 
 #[cfg(test)]
@@ -958,6 +1412,26 @@ mod tests {
         c.execute("DELETE FROM ssh_credentials WHERE id = 1", []).unwrap();
         let left: i64 = c.query_row("SELECT COUNT(*) FROM db_connections", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn only_one_statement_is_accepted() {
+        let ok = |sql: &str, e| check_single_statement(sql, e).is_ok();
+        use Engine::{Mysql, Postgres};
+        assert!(ok("SELECT 1", Postgres));
+        assert!(ok("SELECT 1;\n -- done\n /* really /* done */ */ ", Postgres));
+        assert!(ok("SELECT ';', \"a;b\", $$x; y$$, $fn$ ; $$ ; $fn$, $1", Postgres));
+        assert!(ok("SELECT 'it''s; fine', `a;b` # c; d", Mysql));
+        assert!(ok(r"SELECT 'a\'; still a string'", Mysql));
+        assert!(!ok("SELECT 1; SELECT 2", Postgres));
+        assert!(!ok("SET TRANSACTION READ WRITE; DELETE FROM t", Postgres));
+        assert!(!ok("COMMIT; -- x\nDROP TABLE t", Mysql));
+        // Not an escape in a plain Postgres string: the string ends at the quote.
+        assert!(!ok(r"SELECT 'a\'; DELETE FROM t; --'", Postgres));
+        assert!(!ok("SELECT $$a$$; DELETE FROM t", Postgres));
+        assert!(!ok("SELECT 1 /*! ; DELETE FROM t */", Mysql));
+        assert!(!ok("  -- nothing\n", Postgres));
+        assert!(!ok("", Mysql));
     }
 
     #[test]

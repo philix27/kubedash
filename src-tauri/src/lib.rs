@@ -106,9 +106,12 @@ pub fn run() {
             database::test_db_connection,
             database::open_database,
             database::close_database,
+            database::list_databases,
             database::list_db_tables,
             database::db_table_columns,
             database::db_table_preview,
+            database::db_table_details,
+            database::db_run_query,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

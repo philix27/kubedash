@@ -340,7 +340,7 @@ export function DbConnectionDialog({
             <Label htmlFor="db-database">
               Database{" "}
               <span className="font-normal text-muted-foreground">
-                ({form.engine === "postgres" ? "defaults to the user name" : "optional: all databases"})
+                ({form.engine === "postgres" ? "opened first; defaults to the user name" : "optional: opened first"})
               </span>
             </Label>
             <Input
