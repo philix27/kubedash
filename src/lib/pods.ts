@@ -213,3 +213,39 @@ export interface NamespaceLogs {
 /** Recent logs of every container in a namespace, or of the named pods only. */
 export const namespaceLogs = (namespace: string, sinceSeconds: number, pods?: string[]) =>
   invoke<NamespaceLogs>("namespace_logs", { namespace, sinceSeconds, pods: pods?.length ? pods : null });
+
+// --- one Secret, key by key --------------------------------------------------
+
+export interface SecretDetail {
+  name: string;
+  namespace: string;
+  /** e.g. "Opaque" or "kubernetes.io/tls". */
+  type: string | null;
+  immutable: boolean;
+  /** Tool that appears to manage the Secret and may overwrite manual edits. */
+  managedBy: string | null;
+  /** Keys with the size of their value. No values. */
+  keys: { name: string; bytes: number }[];
+  /** Values can be shown and changed here (a dev namespace). */
+  dev: boolean;
+}
+
+export interface SecretValue {
+  value: string;
+  /** Not UTF-8: `value` is base64. */
+  binary: boolean;
+}
+
+export const secretDetail = (namespace: string, name: string) =>
+  invoke<SecretDetail>("secret_detail", { namespace, name });
+
+/** The value of one key. Dev namespaces only. */
+export const revealSecretKey = (namespace: string, name: string, key: string) =>
+  invoke<SecretValue>("reveal_secret_key", { namespace, name, key });
+
+/**
+ * Replaces one key's value. The backend first asks for Touch ID or the Mac
+ * password; resolves to false when the user cancels that prompt.
+ */
+export const updateSecretKey = (namespace: string, name: string, key: string, value: string) =>
+  invoke<boolean>("update_secret_key", { namespace, name, key, value });

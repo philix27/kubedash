@@ -60,6 +60,7 @@ import { OverviewView } from "@/views/OverviewView";
 import { PortMappingsView } from "@/views/PortMappingsView";
 import { ResourceTabsView, type ResourceTab } from "@/views/ResourceTabsView";
 import { ResourceView } from "@/views/ResourceView";
+import { SecretsView } from "@/views/SecretsView";
 import { DatabaseView } from "@/views/database/DatabaseView";
 import { DbConnectionDialog } from "@/views/database/db-connection-dialog";
 import { PodDetailView } from "@/views/pod/PodDetailView";
@@ -87,7 +88,7 @@ const RESOURCE_TABS: Partial<Record<ViewId, ResourceTab[]>> = {
   ],
   configuration: [
     { kind: "configmaps", label: "Config" },
-    { kind: "secrets", label: "Secrets" },
+    { id: "secrets", label: "Secrets", render: (namespace) => <SecretsView namespace={namespace} /> },
     { kind: "horizontalpodautoscalers", label: "Autoscalers" },
   ],
   storage: [

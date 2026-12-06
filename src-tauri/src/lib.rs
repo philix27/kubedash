@@ -9,6 +9,7 @@ mod error;
 mod nslogs;
 mod pods;
 mod secretimport;
+mod secretview;
 mod secrets;
 mod ssh;
 
@@ -96,6 +97,9 @@ pub fn run() {
             envexport::export_container_env,
         secretimport::secret_import_preview,
         secretimport::secret_import_apply,
+        secretview::secret_detail,
+        secretview::reveal_secret_key,
+        secretview::update_secret_key,
             database::list_db_connections,
             database::save_db_connection,
             database::delete_db_connection,
