@@ -36,6 +36,10 @@ chrono = { version = "0.4.45", default-features = false, features = ["std", "clo
 futures = "0.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "mysql", "mysql-rsa"] }
 tauri-plugin-process = "2"
+# HTTP for API docs: fetching a document and sending test requests. Same
+# TLS stack as the rest of the app (rustls + ring, system trust store).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "gzip", "http2", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 # Touch ID / password prompt (LocalAuthentication) before exporting env files.
 [target.'cfg(target_os = "macos")'.dependencies]

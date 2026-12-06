@@ -1,3 +1,4 @@
+mod apidocs;
 mod auth;
 mod cluster;
 mod credentials;
@@ -100,6 +101,13 @@ pub fn run() {
         secretview::secret_detail,
         secretview::reveal_secret_key,
         secretview::update_secret_key,
+            apidocs::list_api_docs,
+            apidocs::get_api_doc,
+            apidocs::save_api_doc,
+            apidocs::delete_api_doc,
+            apidocs::save_api_environments,
+            apidocs::fetch_api_spec,
+            apidocs::send_api_request,
             database::list_db_connections,
             database::save_db_connection,
             database::delete_db_connection,

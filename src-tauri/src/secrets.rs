@@ -3,7 +3,8 @@
 //! Secrets live in the OS credential store (the macOS Keychain), never in
 //! SQLite. Each secret is one Keychain item: service = the app identifier,
 //! account = `ssh-credential:<id>:<kind>`, or `db-connection:<id>:password`
-//! for database passwords (the id is then the database connection's id).
+//! for database passwords (the id is then the database connection's id), or
+//! `api-doc:<id>:environments` for an API doc's environments.
 
 use crate::error::{AppError, AppResult};
 
@@ -17,6 +18,8 @@ pub enum SecretKind {
     Passphrase,
     /// Password of a saved database connection.
     DbPassword,
+    /// Environments of a saved API doc (they hold tokens), as one JSON value.
+    ApiEnvironments,
 }
 
 impl SecretKind {
@@ -25,6 +28,7 @@ impl SecretKind {
             SecretKind::Password => "password",
             SecretKind::Passphrase => "passphrase",
             SecretKind::DbPassword => "password",
+            SecretKind::ApiEnvironments => "environments",
         }
     }
 }
@@ -32,6 +36,7 @@ impl SecretKind {
 fn account(credential_id: i64, kind: SecretKind) -> String {
     match kind {
         SecretKind::DbPassword => format!("db-connection:{credential_id}:{}", kind.as_str()),
+        SecretKind::ApiEnvironments => format!("api-doc:{credential_id}:{}", kind.as_str()),
         _ => format!("ssh-credential:{credential_id}:{}", kind.as_str()),
     }
 }

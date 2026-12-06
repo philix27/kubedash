@@ -66,6 +66,20 @@ const MIGRATIONS: &[&str] = &[
         CHECK (tls_mode IN ('prefer', 'require', 'verify'));
     ALTER TABLE db_connections ADD COLUMN ca_cert_path TEXT;
     "#,
+    // v6: OpenAPI / Swagger documents saved per connection. Their
+    // environments (base URLs and headers with tokens) are in the Keychain.
+    r#"
+    CREATE TABLE api_docs (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        credential_id INTEGER NOT NULL REFERENCES ssh_credentials(id) ON DELETE CASCADE,
+        name          TEXT    NOT NULL,
+        source_url    TEXT,
+        spec          TEXT    NOT NULL,
+        created_at    TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at    TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX api_docs_credential ON api_docs(credential_id);
+    "#,
 ];
 
 /// Opens (creating if needed) the database file at `path` and applies any

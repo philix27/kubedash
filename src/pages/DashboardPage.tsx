@@ -14,6 +14,7 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import {
   Box,
   Boxes,
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   Columns2,
@@ -54,7 +55,8 @@ import { STATUS_COLORS } from "@/components/status";
 import { useConnection, type ConnectionState } from "@/hooks/use-connection";
 import { usePolling } from "@/hooks/use-polling";
 import { TabActiveContext } from "@/hooks/use-tab-active";
-import { listNamespaces, type ClusterInfo, type ResourceKind } from "@/lib/cluster";
+import { listNamespaces, NAMESPACES_KEY, type ClusterInfo, type ResourceKind } from "@/lib/cluster";
+import { deleteApiDoc, listApiDocs, type ApiDoc } from "@/lib/apidocs";
 import { useSettings } from "@/lib/settings";
 import { errorMessage, setLastNamespace, type SshCredential } from "@/lib/credentials";
 import {
@@ -73,6 +75,8 @@ import { PortMappingsView } from "@/views/PortMappingsView";
 import { ResourceTabsView, type ResourceTab } from "@/views/ResourceTabsView";
 import { ResourceView } from "@/views/ResourceView";
 import { SecretsView } from "@/views/SecretsView";
+import { ApiDocView } from "@/views/apidocs/ApiDocView";
+import { ApiDocDialog } from "@/views/apidocs/api-doc-dialog";
 import { DatabaseView } from "@/views/database/DatabaseView";
 import { DbConnectionDialog } from "@/views/database/db-connection-dialog";
 import { PodDetailView } from "@/views/pod/PodDetailView";
@@ -151,7 +155,8 @@ const SIDEBAR_KEY = "kubedash.sidebarCollapsed";
 
 type TabContent =
   | { kind: "view"; view: ViewId; pod?: PodRef }
-  | { kind: "database"; connectionId: number };
+  | { kind: "database"; connectionId: number }
+  | { kind: "apidoc"; docId: number };
 
 /** The content area is one pane, or two side by side / stacked. */
 type PaneId = "a" | "b";
@@ -306,7 +311,7 @@ interface DashboardPageProps {
 export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPageProps) {
   // Start in the namespace used last time with this connection.
   const [namespace, setNamespace] = useState<string>(credential.lastNamespace ?? ALL);
-  const namespaces = usePolling(listNamespaces, [], 60_000);
+  const namespaces = usePolling(listNamespaces, [], 60_000, NAMESPACES_KEY);
   const connection = useConnection(credential.id);
   const ns = namespace === ALL ? undefined : namespace;
 
@@ -356,9 +361,9 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
     });
   }, []);
 
-  /** Shows `content` in the active tab (a database tab is never replaced). */
+  /** Shows `content` in the active tab (a database or API doc tab is never replaced). */
   function navigate(content: TabContent, inNewTab = false) {
-    if (inNewTab || active.content.kind === "database") {
+    if (inNewTab || active.content.kind !== "view") {
       openTab(content);
       return;
     }
@@ -403,7 +408,7 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
       const from = l.panes[0];
       const pane: PaneId = from === "a" ? "b" : "a";
       // The new pane starts on what is open now, so the two can be compared.
-      // A database is open in one tab only, so that starts on the overview.
+      // A database or API doc is open in one tab only, so that starts on the overview.
       const current = activeTab(l, from).content;
       const tab = newTab(current.kind === "view" ? { ...current } : { kind: "view", view: "overview" }, pane);
       return {
@@ -494,6 +499,49 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
     }
   }
 
+  // --- API docs -----------------------------------------------------------
+  const [apiDocs, setApiDocs] = useState<ApiDoc[]>([]);
+  const [apiDocDialog, setApiDocDialog] = useState<{ open: boolean; existing: ApiDoc | null }>({
+    open: false,
+    existing: null,
+  });
+  // Bumped when a doc is edited, to reload its open tab.
+  const [docRevisions, setDocRevisions] = useState<Record<number, number>>({});
+
+  const loadApiDocs = useCallback(async () => {
+    try {
+      setApiDocs(await listApiDocs(credential.id));
+    } catch (err) {
+      toast.error("Could not load API docs", { description: errorMessage(err) });
+    }
+  }, [credential.id]);
+  useEffect(() => {
+    loadApiDocs();
+  }, [loadApiDocs]);
+
+  function openApiDocTab(d: ApiDoc) {
+    const existing = tabs.find((t) => t.content.kind === "apidoc" && t.content.docId === d.id);
+    if (existing) selectTab(existing.pane, existing.id);
+    else openTab({ kind: "apidoc", docId: d.id });
+  }
+
+  async function removeApiDoc(d: ApiDoc) {
+    const ok = await ask(`Delete the API doc "${d.name}"? Its environments are removed from the Keychain.`, {
+      title: "Delete API doc",
+      kind: "warning",
+      okLabel: "Delete",
+    });
+    if (!ok) return;
+    try {
+      await deleteApiDoc(d.id);
+      tabs.filter((t) => t.content.kind === "apidoc" && t.content.docId === d.id).forEach((t) => closeTab(t.id));
+      toast.success(`Deleted ${d.name}`);
+      loadApiDocs();
+    } catch (err) {
+      toast.error("Could not delete", { description: errorMessage(err) });
+    }
+  }
+
   // --- Sidebar ------------------------------------------------------------
   const { showDatabases } = useSettings();
   // Collapsible; the choice is remembered across sessions.
@@ -517,6 +565,10 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
       const db = databases.find((d) => d.id === c.connectionId);
       return { id: tab.id, label: db?.name ?? "Database", icon: Database, title: db ? `${db.name} · ${dbLocation(db)}` : undefined };
     }
+    if (c.kind === "apidoc") {
+      const d = apiDocs.find((x) => x.id === c.docId);
+      return { id: tab.id, label: d?.name ?? "API doc", icon: BookOpen, title: d?.sourceUrl ?? d?.name };
+    }
     if (c.pod) return { id: tab.id, label: c.pod.name, icon: Box, title: `${c.pod.namespace}/${c.pod.name}` };
     const nav = NAV_ITEMS.find((i) => i.id === c.view)!;
     return { id: tab.id, label: nav.label, icon: nav.icon };
@@ -525,6 +577,8 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
   const content = active.content;
   const activeView = content.kind === "view" ? content.view : null;
   const activeDb = content.kind === "database" ? databases.find((d) => d.id === content.connectionId) : undefined;
+
+  const activeDocId = content.kind === "apidoc" ? content.docId : null;
 
   /** Updates one tab's content in place. */
   function setTabContent(id: string, next: TabContent) {
@@ -539,6 +593,14 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
         <DatabaseView key={`${db.id}:${revisions[db.id] ?? 0}`} connection={db} />
       ) : (
         <p className="p-6 text-sm text-muted-foreground">This database connection no longer exists.</p>
+      );
+    }
+    if (c.kind === "apidoc") {
+      const d = apiDocs.find((x) => x.id === c.docId);
+      return d ? (
+        <ApiDocView key={`${d.id}:${docRevisions[d.id] ?? 0}`} doc={d} />
+      ) : (
+        <p className="p-6 text-sm text-muted-foreground">This API doc no longer exists.</p>
       );
     }
 
@@ -760,6 +822,84 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
                 ))}
             </div>
             )}
+            <div className="space-y-0.5">
+              <SectionTitle
+                collapsed={collapsed}
+                label="API Docs"
+                action={
+                  <button
+                    type="button"
+                    onClick={() => setApiDocDialog({ open: true, existing: null })}
+                    className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                    aria-label="Add API doc"
+                    title="Add API doc"
+                  >
+                    <Plus className="size-3.5" />
+                  </button>
+                }
+              />
+              {apiDocs.map((d) => (
+                <SidebarItem
+                  key={d.id}
+                  collapsed={collapsed}
+                  label={d.name}
+                  tooltip={d.sourceUrl ? `${d.name} · ${d.sourceUrl}` : d.name}
+                  icon={BookOpen}
+                  active={activeDocId === d.id}
+                  onOpen={() => openApiDocTab(d)}
+                  menu={
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        render={
+                          <button
+                            type="button"
+                            aria-label={`Actions for ${d.name}`}
+                            className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground"
+                          />
+                        }
+                      >
+                        <EllipsisVertical className="size-3.5" />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="start" side="right" className="w-44">
+                        <DropdownMenuItem onClick={() => openApiDocTab(d)}>
+                          <BookOpen /> Open
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => setApiDocDialog({ open: true, existing: d })}>
+                          <Pencil /> Edit
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem variant="destructive" onClick={() => removeApiDoc(d)}>
+                          <Trash2 /> Delete
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  }
+                />
+              ))}
+              {apiDocs.length === 0 &&
+                (collapsed ? (
+                  withTip(
+                    true,
+                    "Add API doc",
+                    <button
+                      type="button"
+                      aria-label="Add API doc"
+                      onClick={() => setApiDocDialog({ open: true, existing: null })}
+                      className="flex w-full justify-center rounded-md py-1.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <Plus className="size-4" />
+                    </button>,
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setApiDocDialog({ open: true, existing: null })}
+                    className="w-full rounded-md border border-dashed px-2 py-2 text-left text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    Add a Swagger / OpenAPI doc…
+                  </button>
+                ))}
+            </div>
           </nav>
 
           <div className={cn("flex gap-1 border-t p-2", collapsed ? "flex-col items-center" : "items-center")}>
@@ -912,6 +1052,17 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
           await loadDatabases();
           if (dbDialog.existing) setRevisions((r) => ({ ...r, [saved.id]: (r[saved.id] ?? 0) + 1 }));
           if (connect) openDatabaseTab(saved);
+        }}
+      />
+      <ApiDocDialog
+        open={apiDocDialog.open}
+        onOpenChange={(open) => setApiDocDialog((d) => ({ ...d, open }))}
+        credentialId={credential.id}
+        existing={apiDocDialog.existing}
+        onSaved={async (saved) => {
+          await loadApiDocs();
+          if (apiDocDialog.existing) setDocRevisions((r) => ({ ...r, [saved.id]: (r[saved.id] ?? 0) + 1 }));
+          else openTab({ kind: "apidoc", docId: saved.id });
         }}
       />
     </div>
