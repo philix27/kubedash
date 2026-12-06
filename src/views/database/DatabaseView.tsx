@@ -514,7 +514,7 @@ function TableTabs({
     );
   const line = <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#338ced]" aria-hidden />;
   return (
-    <div role="tablist" aria-label="Open tables" className="flex shrink-0 overflow-x-auto border-b bg-muted/30">
+    <div role="tablist" aria-label="Open tables" className="flex shrink-0 overflow-x-auto border-b bg-muted/30 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       {leading}
       <button
         type="button"
