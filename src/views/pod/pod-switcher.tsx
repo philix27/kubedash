@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/select";
 import { podStatus } from "@/features/resource-defs";
 import { usePolling } from "@/hooks/use-polling";
-import { listResources } from "@/lib/cluster";
+import { listResources, resourcesKey } from "@/lib/cluster";
 import type { PodRef } from "@/lib/pods";
 
 function controllerUid(pod?: Pod): string | undefined {
@@ -39,7 +39,12 @@ export function PodSwitcher({
   current?: Pod;
   onSwitch: (ref: PodRef) => void;
 }) {
-  const { data: pods } = usePolling(() => listResources<Pod>("pods", podRef.namespace), [podRef.namespace], 15_000);
+  const { data: pods } = usePolling(
+    () => listResources<Pod>("pods", podRef.namespace),
+    [podRef.namespace],
+    15_000,
+    resourcesKey("pods", podRef.namespace),
+  );
 
   const owner = controllerUid(current);
   const all = [...(pods ?? [])].sort((a, b) => (a.metadata?.name ?? "").localeCompare(b.metadata?.name ?? ""));

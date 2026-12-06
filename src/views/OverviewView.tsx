@@ -13,9 +13,10 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { usePolling } from "@/hooks/use-polling";
+import { REFRESH_MS, usePolling } from "@/hooks/use-polling";
 import {
   clusterOverview,
+  OVERVIEW_KEY,
   formatBytes,
   formatCores,
   formatPercent,
@@ -270,7 +271,7 @@ function NodeUsage({
 }
 
 export function OverviewView() {
-  const { data, error } = usePolling(clusterOverview, []);
+  const { data, error } = usePolling(clusterOverview, [], REFRESH_MS, OVERVIEW_KEY);
 
   if (!data) {
     if (error) return <ErrorCard message={error} />;

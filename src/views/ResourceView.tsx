@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/table";
 import { RESOURCE_DEFS, type Column } from "@/features/resource-defs";
 import { usePolling } from "@/hooks/use-polling";
-import { listResources, type ResourceKind } from "@/lib/cluster";
+import { listResources, refreshInterval, resourcesKey, type ResourceKind } from "@/lib/cluster";
 import { ErrorCard } from "@/views/OverviewView";
 
 type Obj = { metadata?: ObjectMeta };
@@ -48,7 +48,12 @@ export function ResourceView({
   const def = RESOURCE_DEFS[kind];
   // Cluster-wide kinds ignore the selected namespace.
   if (def.clusterScoped) namespace = undefined;
-  const { data, error } = usePolling(() => listResources<Obj>(kind, namespace), [kind, namespace]);
+  const { data, error } = usePolling(
+    () => listResources<Obj>(kind, namespace),
+    [kind, namespace],
+    refreshInterval(kind),
+    resourcesKey(kind, namespace),
+  );
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<{ col: number; desc: boolean }>({ col: 0, desc: false });
 

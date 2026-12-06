@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ask } from "@tauri-apps/plugin-dialog";
 
+import { cachedFetch, clearCache } from "./cache";
 import type { SshCredentialInput } from "./credentials";
 
 export interface ClusterInfo {
@@ -102,10 +103,17 @@ export function isAppError(err: unknown): err is AppError {
   return typeof err === "object" && err !== null && "code" in err && "message" in err;
 }
 
-export const connectCluster = (credentialId: number, trustFingerprint?: string) =>
-  invoke<ClusterInfo>("connect_cluster", { credentialId, trustFingerprint });
+// Cached lists belong to one connection, so both of these empty the cache.
+export const connectCluster = async (credentialId: number, trustFingerprint?: string) => {
+  const info = await invoke<ClusterInfo>("connect_cluster", { credentialId, trustFingerprint });
+  clearCache();
+  return info;
+};
 
-export const disconnectCluster = () => invoke<void>("disconnect_cluster");
+export const disconnectCluster = async () => {
+  clearCache();
+  await invoke<void>("disconnect_cluster");
+};
 
 /** Whether the API server still answers through the SSH tunnel. */
 export const connectionStatus = () =>
@@ -119,6 +127,27 @@ export const listResources = <T>(kind: ResourceKind, namespace?: string) =>
 
 export const listNamespaces = () =>
   invoke<string[]>("list_resources", { kind: "namespaces", namespace: null });
+
+// --- client cache -----------------------------------------------------------
+
+/** Cache keys, for `usePolling`'s `cacheKey`. */
+export const OVERVIEW_KEY = "overview";
+export const NAMESPACES_KEY = "namespaces";
+export const resourcesKey = (kind: ResourceKind, namespace?: string) => `resources:${kind}:${namespace ?? "*"}`;
+
+/** Kinds that change by the second; the rest are refreshed less often. */
+const FAST_KINDS: ResourceKind[] = ["pods", "deployments", "statefulsets", "daemonsets", "replicasets", "jobs"];
+
+/** How often a list of `kind` is refreshed while it is on screen. */
+export const refreshInterval = (kind: ResourceKind) => (FAST_KINDS.includes(kind) ? 10_000 : 30_000);
+
+/**
+ * `listResources` through the client cache: reuses a copy fetched within
+ * `maxAgeMs` (0 always asks the cluster) and shares a request already on its
+ * way with the other views that want the same list.
+ */
+export const listResourcesCached = <T>(kind: ResourceKind, namespace: string | undefined, maxAgeMs: number) =>
+  cachedFetch(resourcesKey(kind, namespace), () => listResources<T>(kind, namespace), maxAgeMs);
 
 // --- formatting -------------------------------------------------------------
 

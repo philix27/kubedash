@@ -10,9 +10,9 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { podStatus } from "@/features/resource-defs";
-import { usePolling } from "@/hooks/use-polling";
+import { REFRESH_MS, usePolling } from "@/hooks/use-polling";
 import { useReload } from "@/hooks/use-reload";
-import { listResources } from "@/lib/cluster";
+import { listResources, resourcesKey } from "@/lib/cluster";
 import { errorMessage } from "@/lib/credentials";
 import { namespaceLogs, type NamespaceLogs } from "@/lib/pods";
 import { cn } from "@/lib/utils";
@@ -161,7 +161,12 @@ export function LogsView({ namespace }: { namespace?: string }) {
   const [reloadKey, setReloadKey] = useState(0);
   useReload(() => setReloadKey((k) => k + 1));
 
-  const pods = usePolling(() => (namespace ? listResources<Pod>("pods", namespace) : Promise.resolve([])), [namespace]);
+  const pods = usePolling(
+    () => (namespace ? listResources<Pod>("pods", namespace) : Promise.resolve([])),
+    [namespace],
+    REFRESH_MS,
+    namespace ? resourcesKey("pods", namespace) : undefined,
+  );
 
   // A selection belongs to its namespace.
   useEffect(() => {

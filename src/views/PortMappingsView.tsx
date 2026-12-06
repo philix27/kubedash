@@ -17,7 +17,7 @@ import {
 } from "@/components/ui/table";
 import { serviceExternal } from "@/features/resource-defs";
 import { usePolling } from "@/hooks/use-polling";
-import { listResources } from "@/lib/cluster";
+import { listResourcesCached } from "@/lib/cluster";
 import { ErrorCard } from "@/views/OverviewView";
 
 interface Mapping {
@@ -44,12 +44,15 @@ interface Mapping {
  */
 export function PortMappingsView({ namespace }: { namespace?: string }) {
   const { data, error } = usePolling(
-    () =>
-      Promise.all([
-        listResources<Service>("services", namespace),
-        listResources<EndpointSlice>("endpointslices", namespace),
-        listResources<Pod>("pods", namespace),
-      ]),
+    (force) => {
+      // Shared with the Services and Pods lists when they are open too.
+      const maxAge = force ? 0 : 5_000;
+      return Promise.all([
+        listResourcesCached<Service>("services", namespace, maxAge),
+        listResourcesCached<EndpointSlice>("endpointslices", namespace, maxAge),
+        listResourcesCached<Pod>("pods", namespace, maxAge),
+      ]);
+    },
     [namespace],
   );
   const [query, setQuery] = useState("");
