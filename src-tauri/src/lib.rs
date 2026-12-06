@@ -7,12 +7,14 @@ mod db;
 mod envedit;
 mod envexport;
 mod error;
+mod live;
 mod nslogs;
 mod pods;
 mod secretimport;
 mod secretview;
 mod secrets;
 mod ssh;
+mod windows;
 
 use std::sync::Mutex;
 
@@ -69,9 +71,24 @@ pub fn run() {
             app.manage(cluster::ClusterState::default());
             app.manage(pods::LogStreams::default());
             app.manage(database::DbSessions::default());
+            app.manage(windows::WindowContents::default());
+            app.manage(live::LiveLists::default());
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                let app = window.app_handle();
+                if window.label() == windows::MAIN_WINDOW {
+                    // The main window owns the session: the others close with it.
+                    windows::close_extra(app);
+                } else {
+                    windows::forget(app, window.label());
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            windows::open_window,
+            windows::window_context,
             credentials::list_ssh_credentials,
             credentials::save_ssh_credential,
             credentials::delete_ssh_credential,
@@ -82,7 +99,7 @@ pub fn run() {
             cluster::disconnect_cluster,
             cluster::connection_status,
             cluster::cluster_overview,
-            cluster::list_resources,
+            live::list_resources,
             pods::get_pod,
             pods::pod_events,
             pods::pod_metrics,

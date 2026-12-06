@@ -35,6 +35,7 @@ import {
   Square,
   SquarePlus,
   Trash2,
+  X,
 } from "lucide-react";
 import type { Pod } from "kubernetes-types/core/v1";
 
@@ -58,6 +59,7 @@ import { TabActiveContext } from "@/hooks/use-tab-active";
 import { listNamespaces, NAMESPACES_KEY, type ClusterInfo, type ResourceKind } from "@/lib/cluster";
 import { deleteApiDoc, listApiDocs, type ApiDoc } from "@/lib/apidocs";
 import { useSettings } from "@/lib/settings";
+import { openWindow } from "@/lib/windows";
 import { errorMessage, setLastNamespace, type SshCredential } from "@/lib/credentials";
 import {
   closeDatabase,
@@ -153,7 +155,7 @@ const SIDEBAR_KEY = "kubedash.sidebarCollapsed";
 // Tabs
 // ---------------------------------------------------------------------------
 
-type TabContent =
+export type TabContent =
   | { kind: "view"; view: ViewId; pod?: PodRef }
   | { kind: "database"; connectionId: number }
   | { kind: "apidoc"; docId: number };
@@ -306,17 +308,33 @@ interface DashboardPageProps {
   credential: SshCredential;
   cluster: ClusterInfo;
   onDisconnect: () => void;
+  /**
+   * Set in a window opened from a tab: the tab and namespace to start on.
+   * Such a window shares the main window's connection and does not own it.
+   */
+  opened?: WindowStart;
 }
 
-export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPageProps) {
+/** What a window opened from a tab starts on. */
+export interface WindowStart {
+  content: TabContent;
+  /** Null: all namespaces. */
+  namespace: string | null;
+}
+
+export function DashboardPage({ credential, cluster, onDisconnect, opened }: DashboardPageProps) {
   // Start in the namespace used last time with this connection.
-  const [namespace, setNamespace] = useState<string>(credential.lastNamespace ?? ALL);
+  const [namespace, setNamespace] = useState<string>(
+    opened ? (opened.namespace ?? ALL) : (credential.lastNamespace ?? ALL),
+  );
   const namespaces = usePolling(listNamespaces, [], 60_000, NAMESPACES_KEY);
   const connection = useConnection(credential.id);
   const ns = namespace === ALL ? undefined : namespace;
 
   function selectNamespace(next: string) {
     setNamespace(next);
+    // Only the main window's choice is the one to come back to next time.
+    if (opened) return;
     setLastNamespace(credential.id, next === ALL ? null : next).catch((err) =>
       toast.error("Could not remember the namespace", { description: errorMessage(err) }),
     );
@@ -333,7 +351,7 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
 
   // --- Tabs and panes -----------------------------------------------------
   const [layout, setLayout] = useState<Layout>(() => {
-    const first = newTab({ kind: "view", view: "overview" }, "a");
+    const first = newTab(opened?.content ?? { kind: "view", view: "overview" }, "a");
     return { tabs: [first], panes: ["a"], active: { a: first.id }, focused: "a", direction: "row", ratio: 0.5 };
   });
   const { tabs } = layout;
@@ -579,6 +597,15 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
   const activeDb = content.kind === "database" ? databases.find((d) => d.id === content.connectionId) : undefined;
 
   const activeDocId = content.kind === "apidoc" ? content.docId : null;
+
+  function openInWindow(id: string) {
+    const tab = tabs.find((t) => t.id === id);
+    if (!tab) return;
+    const start: WindowStart = { content: tab.content, namespace: ns ?? null };
+    openWindow(tabItem(tab).label, start).catch((err) =>
+      toast.error("Could not open a new window", { description: errorMessage(err) }),
+    );
+  }
 
   /** Updates one tab's content in place. */
   function setTabContent(id: string, next: TabContent) {
@@ -906,11 +933,18 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
             <SettingsMenu />
             <Tooltip>
               <TooltipTrigger
-                render={<Button variant="ghost" size="icon" onClick={onDisconnect} aria-label="Disconnect" />}
+                render={
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={onDisconnect}
+                    aria-label={opened ? "Close window" : "Disconnect"}
+                  />
+                }
               >
-                <LogOut />
+                {opened ? <X /> : <LogOut />}
               </TooltipTrigger>
-              <TooltipContent side={collapsed ? "right" : "top"}>Disconnect</TooltipContent>
+              <TooltipContent side={collapsed ? "right" : "top"}>{opened ? "Close window" : "Disconnect"}</TooltipContent>
             </Tooltip>
           </div>
         </aside>
@@ -954,6 +988,7 @@ export function DashboardPage({ credential, cluster, onDisconnect }: DashboardPa
                   onSelect={(id) => selectTab(pane, id)}
                   onClose={closeTab}
                   onNew={() => openTab({ kind: "view", view: "overview" }, pane)}
+                  onOpenInWindow={openInWindow}
                   trailing={
                     topRight && (
                       <>

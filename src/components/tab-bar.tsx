@@ -1,5 +1,13 @@
 import { useEffect, useRef, type ComponentType, type ReactNode } from "react";
-import { Plus, X } from "lucide-react";
+import { AppWindow, Plus, X } from "lucide-react";
+
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 
 import { cn } from "@/lib/utils";
 
@@ -12,7 +20,8 @@ export interface TabBarItem {
 }
 
 /**
- * Browser-style tabs. Middle-click or the × closes a tab; the + opens a new one.
+ * Browser-style tabs. Middle-click or the × closes a tab; the + opens a new
+ * one; right-click offers to open the tab in a window of its own.
  */
 export function TabBar({
   tabs,
@@ -20,6 +29,7 @@ export function TabBar({
   onSelect,
   onClose,
   onNew,
+  onOpenInWindow,
   trailing,
   dimmed = false,
 }: {
@@ -28,6 +38,8 @@ export function TabBar({
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onNew: () => void;
+  /** Adds "Open in new window" to a tab's right-click menu. */
+  onOpenInWindow?: (id: string) => void;
   /** Shown at the far right, after the tabs. */
   trailing?: ReactNode;
   /** This bar's pane is not the focused one: the active tab's line is grey. */
@@ -57,8 +69,9 @@ export function TabBar({
         {tabs.map((tab) => {
           const active = tab.id === activeId;
           return (
-            <div
-              key={tab.id}
+            <ContextMenu key={tab.id}>
+            <ContextMenuTrigger
+              render={<div />}
               data-tab-id={tab.id}
               role="tab"
               aria-selected={active}
@@ -108,7 +121,21 @@ export function TabBar({
               >
                 <X className="size-3" />
               </button>
-            </div>
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+              {onOpenInWindow && (
+                <>
+                  <ContextMenuItem onClick={() => onOpenInWindow(tab.id)}>
+                    <AppWindow /> Open in new window
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                </>
+              )}
+              <ContextMenuItem onClick={() => onClose(tab.id)}>
+                <X /> Close tab
+              </ContextMenuItem>
+            </ContextMenuContent>
+            </ContextMenu>
           );
         })}
       </div>

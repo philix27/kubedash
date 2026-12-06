@@ -1,4 +1,5 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import type { ObjectMeta } from "kubernetes-types/meta/v1";
 import { ArrowDown, ArrowUp, Search } from "lucide-react";
 
@@ -19,6 +20,23 @@ import { listResources, refreshInterval, resourcesKey, type ResourceKind } from 
 import { ErrorCard } from "@/views/OverviewView";
 
 type Obj = { metadata?: ObjectMeta };
+
+/** Longer lists draw only the rows on screen. */
+const VIRTUALIZE_FROM = 100;
+const ROW_HEIGHT = 41;
+/** Ages ("40s", "5m") move on even when the list itself did not change. */
+const AGE_TICK_MS = 15_000;
+
+/** The element whose scrolling moves `el` up and down. */
+function scrollParent(el: HTMLElement | null): HTMLElement | null {
+  for (let p = el?.parentElement ?? null; p; p = p.parentElement) {
+    // The table's own wrapper scrolls sideways only.
+    if (p.dataset.slot === "table-container") continue;
+    const overflow = getComputedStyle(p).overflowY;
+    if (overflow === "auto" || overflow === "scroll") return p;
+  }
+  return null;
+}
 
 const nameColumn: Column<Obj> = {
   header: "Name",
@@ -82,6 +100,72 @@ export function ResourceView({
     });
   }, [data, query, sort, columns]);
 
+  // An unchanged list is not re-rendered by the poll, so tick for the ages.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => !document.hidden && setTick((t) => t + 1), AGE_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Long lists: only the rows in view (and a few around them) are in the page.
+  const virtual = rows.length >= VIRTUALIZE_FROM;
+  const body = useRef<HTMLTableSectionElement>(null);
+  const [scroller, setScroller] = useState<HTMLElement | null>(null);
+  // How far down the scrolling area the first row starts.
+  const [offset, setOffset] = useState(0);
+  useEffect(() => {
+    const el = body.current;
+    const parent = scrollParent(el);
+    if (parent !== scroller) setScroller(parent);
+    if (!el || !parent) return;
+    const top = Math.round(el.getBoundingClientRect().top - parent.getBoundingClientRect().top + parent.scrollTop);
+    if (Math.abs(top - offset) > 1) setOffset(top);
+  });
+  const virtualizer = useVirtualizer({
+    count: virtual ? rows.length : 0,
+    getScrollElement: () => scroller,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 12,
+    scrollMargin: offset,
+    getItemKey: (i) => rows[i]?.metadata?.uid ?? i,
+  });
+  const virtualItems = virtual ? virtualizer.getVirtualItems() : null;
+  const spaceAbove = virtualItems?.length ? virtualItems[0].start - offset : 0;
+  const spaceBelow = virtualItems?.length
+    ? virtualizer.getTotalSize() - (virtualItems[virtualItems.length - 1].end - offset)
+    : 0;
+  const spacer = (height: number) =>
+    height > 0 && (
+      <tr aria-hidden className="border-0">
+        <td colSpan={columns.length + (rowActions ? 1 : 0)} className="p-0" style={{ height }} />
+      </tr>
+    );
+
+  const renderRow = (item: Obj, index?: number) => (
+    <TableRow
+      key={item.metadata?.uid ?? `${item.metadata?.namespace}/${item.metadata?.name}`}
+      ref={index === undefined ? undefined : virtualizer.measureElement}
+      data-index={index}
+      className={onSelect ? "cursor-pointer" : undefined}
+      onClick={onSelect ? () => onSelect(item) : undefined}
+      tabIndex={onSelect ? 0 : undefined}
+      onKeyDown={
+        onSelect
+          ? (e) => {
+              if (e.key === "Enter") onSelect(item);
+            }
+          : undefined
+      }
+    >
+      {columns.map((c) => (
+        <TableCell key={c.header} className="align-top whitespace-normal">
+          {c.cell(item)}
+        </TableCell>
+      ))}
+      {rowActions && <TableCell className="py-1 text-right align-top">{rowActions(item)}</TableCell>}
+    </TableRow>
+  );
+
   return (
     <Card>
       <CardHeader className="flex flex-row items-start justify-between gap-4">
@@ -138,29 +222,16 @@ export function ResourceView({
                 {rowActions && <TableHead className="w-12" aria-label="Actions" />}
               </TableRow>
             </TableHeader>
-            <TableBody>
-              {rows.map((item) => (
-                <TableRow
-                  key={item.metadata?.uid ?? `${item.metadata?.namespace}/${item.metadata?.name}`}
-                  className={onSelect ? "cursor-pointer" : undefined}
-                  onClick={onSelect ? () => onSelect(item) : undefined}
-                  tabIndex={onSelect ? 0 : undefined}
-                  onKeyDown={
-                    onSelect
-                      ? (e) => {
-                          if (e.key === "Enter") onSelect(item);
-                        }
-                      : undefined
-                  }
-                >
-                  {columns.map((c) => (
-                    <TableCell key={c.header} className="align-top whitespace-normal">
-                      {c.cell(item)}
-                    </TableCell>
-                  ))}
-                  {rowActions && <TableCell className="py-1 text-right align-top">{rowActions(item)}</TableCell>}
-                </TableRow>
-              ))}
+            <TableBody ref={body}>
+              {virtualItems ? (
+                <>
+                  {spacer(spaceAbove)}
+                  {virtualItems.map((v) => rows[v.index] && renderRow(rows[v.index], v.index))}
+                  {spacer(spaceBelow)}
+                </>
+              ) : (
+                rows.map((item) => renderRow(item))
+              )}
             </TableBody>
           </Table>
         ) : null}

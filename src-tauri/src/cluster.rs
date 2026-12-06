@@ -5,22 +5,13 @@ use std::collections::BTreeMap;
 
 use base64::Engine;
 use chrono::{DateTime, TimeDelta, Utc};
-use k8s_openapi::api::{
-    apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet},
-    autoscaling::v2::HorizontalPodAutoscaler,
-    batch::v1::{CronJob, Job},
-    core::v1::{ConfigMap, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret, Service},
-    discovery::v1::EndpointSlice,
-    networking::v1::{Ingress, NetworkPolicy},
-};
 use kube::{
-    api::{Api, ListParams},
     config::{ExecConfig, KubeConfigOptions, Kubeconfig},
-    Client, Config, Resource, ResourceExt,
+    Client, Config,
 };
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 use serde_json::Value;
-use tauri::State;
+use tauri::{Manager, State};
 use tokio::{sync::Mutex, task::JoinHandle};
 
 use crate::{
@@ -87,6 +78,11 @@ impl ClusterState {
     pub(crate) async fn ssh(&self) -> AppResult<SshSession> {
         let guard = self.0.lock().await;
         Ok(guard.as_ref().ok_or(AppError::NotConnected)?.ssh.clone())
+    }
+
+    /// The active connection, as the frontend knows it.
+    pub(crate) async fn info(&self) -> Option<ClusterInfo> {
+        self.0.lock().await.as_ref().map(|s| s.info.clone())
     }
 
     async fn close(&self) {
@@ -386,6 +382,7 @@ async fn open_session(target: SshTarget, credential_id: i64) -> AppResult<Sessio
 /// an unknown host key.
 #[tauri::command]
 pub async fn connect_cluster(
+    app: tauri::AppHandle,
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
     cluster: State<'_, ClusterState>,
@@ -400,7 +397,8 @@ pub async fn connect_cluster(
     };
     let (password, passphrase) = credentials::load_secrets(secrets.0.as_ref(), credential_id)?;
 
-    // Log streams and database tunnels ride on the old SSH session.
+    // Watches, log streams and database tunnels ride on the old SSH session.
+    app.state::<crate::live::LiveLists>().clear();
     crate::pods::stop_all(&streams).await;
     databases.close_all().await;
     cluster.close().await;
@@ -517,10 +515,14 @@ pub async fn connection_status(cluster: State<'_, ClusterState>) -> AppResult<Co
 
 #[tauri::command]
 pub async fn disconnect_cluster(
+    app: tauri::AppHandle,
     cluster: State<'_, ClusterState>,
     streams: State<'_, crate::pods::LogStreams>,
     databases: State<'_, crate::database::DbSessions>,
 ) -> AppResult<()> {
+    // Windows opened from a tab show this connection, so they go with it.
+    crate::windows::close_extra(&app);
+    app.state::<crate::live::LiveLists>().clear();
     crate::pods::stop_all(&streams).await;
     databases.close_all().await;
     cluster.close().await;
@@ -653,34 +655,16 @@ async fn node_metrics(client: &Client) -> Result<BTreeMap<String, (f64, f64)>, S
     Ok(out)
 }
 
-#[tauri::command]
-pub async fn cluster_overview(cluster: State<'_, ClusterState>) -> AppResult<Overview> {
-    let client = cluster.client().await?;
-    let nodes_api: Api<Node> = Api::all(client.clone());
-    let pods_api: Api<Pod> = Api::all(client.clone());
-    let ns_api: Api<Namespace> = Api::all(client.clone());
-    let readyz = http::Request::get("/readyz?verbose")
-        .body(Vec::new())
-        .map_err(|e| AppError::Other(e.to_string()))?;
-
-    let lp = ListParams::default();
-    let (nodes, pods, namespaces, metrics, readyz) = tokio::join!(
-        nodes_api.list(&lp),
-        pods_api.list(&lp),
-        ns_api.list(&lp),
-        node_metrics(&client),
-        client.request_text(readyz),
-    );
-    let (nodes, pods, namespaces) = (nodes?, pods?, namespaces?);
-
-    // Pods
+/// Counts pods by phase, and per node; adds each to its namespace in `per_ns` (pods, running).
+fn count_pods<'a>(
+    pods: impl Iterator<Item = &'a Value>,
+    per_ns: &mut BTreeMap<String, (usize, usize)>,
+) -> (PodCounts, BTreeMap<String, usize>) {
     let mut counts = PodCounts::default();
     let mut per_node: BTreeMap<String, usize> = BTreeMap::new();
-    let mut per_ns: BTreeMap<String, (usize, usize)> =
-        namespaces.items.iter().map(|n| (n.name_any(), (0, 0))).collect();
-    for pod in &pods.items {
+    for pod in pods {
         counts.total += 1;
-        let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref()).unwrap_or("Unknown");
+        let phase = pod["status"]["phase"].as_str().unwrap_or("Unknown");
         match phase {
             "Running" => counts.running += 1,
             "Pending" => counts.pending += 1,
@@ -688,70 +672,93 @@ pub async fn cluster_overview(cluster: State<'_, ClusterState>) -> AppResult<Ove
             "Failed" => counts.failed += 1,
             _ => counts.unknown += 1,
         }
-        let waiting_badly = pod
-            .status
-            .as_ref()
-            .and_then(|s| s.container_statuses.as_ref())
+        let waiting_badly = pod["status"]["containerStatuses"]
+            .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|c| c.state.as_ref()?.waiting.as_ref()?.reason.as_deref())
+            .filter_map(|c| c["state"]["waiting"]["reason"].as_str())
             .any(|r| matches!(r, "CrashLoopBackOff" | "ImagePullBackOff" | "ErrImagePull" | "CreateContainerConfigError"));
         if waiting_badly || phase == "Failed" {
             counts.unhealthy += 1;
         }
-        if let Some(node) = pod.spec.as_ref().and_then(|s| s.node_name.clone()) {
-            *per_node.entry(node).or_default() += 1;
+        if let Some(node) = pod["spec"]["nodeName"].as_str() {
+            *per_node.entry(node.to_string()).or_default() += 1;
         }
-        let entry = per_ns.entry(pod.namespace().unwrap_or_default()).or_default();
+        let entry = per_ns.entry(pod["metadata"]["namespace"].as_str().unwrap_or_default().to_string()).or_default();
         entry.0 += 1;
         if phase == "Running" {
             entry.1 += 1;
         }
     }
+    (counts, per_node)
+}
+
+#[tauri::command]
+pub async fn cluster_overview(
+    app: tauri::AppHandle,
+    cluster: State<'_, ClusterState>,
+    live: State<'_, crate::live::LiveLists>,
+) -> AppResult<Overview> {
+    let client = cluster.client().await?;
+    let readyz = http::Request::get("/readyz?verbose")
+        .body(Vec::new())
+        .map_err(|e| AppError::Other(e.to_string()))?;
+
+    // Nodes, pods and namespaces come from their watches, so only node
+    // metrics and the health check ask the cluster each time.
+    let (nodes, pods, namespaces, metrics, readyz) = tokio::join!(
+        live.get(&app, client.clone(), "nodes", None),
+        live.get(&app, client.clone(), "pods", None),
+        live.get(&app, client.clone(), "namespaces", None),
+        node_metrics(&client),
+        client.request_text(readyz),
+    );
+    let (nodes, pods, namespaces) = (nodes?, pods?, namespaces?);
+
+    // Pods
+    let mut per_ns: BTreeMap<String, (usize, usize)> = namespaces.read(|items| {
+        items.filter_map(Value::as_str).map(|name| (name.to_string(), (0, 0))).collect()
+    });
+    let (counts, per_node) = pods.read(|items| count_pods(items, &mut per_ns));
 
     // Nodes
     let (metrics, metrics_error) = match metrics {
         Ok(m) => (Some(m), None),
         Err(e) => (None, Some(e)),
     };
-    let nodes: Vec<NodeSummary> = nodes
-        .items
-        .iter()
-        .map(|n| {
-            let name = n.name_any();
-            let status = n.status.as_ref();
-            let ready = status
-                .and_then(|s| s.conditions.as_ref())
-                .into_iter()
-                .flatten()
-                .any(|c| c.type_ == "Ready" && c.status == "True");
-            let alloc = status.and_then(|s| s.allocatable.as_ref());
-            let roles = n
-                .labels()
-                .keys()
-                .filter_map(|k| k.strip_prefix("node-role.kubernetes.io/"))
-                .map(str::to_string)
-                .collect();
-            let usage = metrics.as_ref().and_then(|m| m.get(&name));
-            NodeSummary {
-                ready,
-                roles,
-                kubelet_version: status
-                    .and_then(|s| s.node_info.as_ref())
-                    .map(|i| i.kubelet_version.clone())
-                    .unwrap_or_default(),
-                cpu_allocatable: alloc.and_then(|a| a.get("cpu")).map(|q| parse_cpu(&q.0)).unwrap_or(0.0),
-                memory_allocatable: alloc
-                    .and_then(|a| a.get("memory"))
-                    .map(|q| parse_memory(&q.0))
-                    .unwrap_or(0.0),
-                cpu_usage: usage.map(|u| u.0),
-                memory_usage: usage.map(|u| u.1),
-                pods: per_node.get(&name).copied().unwrap_or(0),
-                name,
-            }
-        })
-        .collect();
+    let nodes: Vec<NodeSummary> = nodes.read(|items| {
+        items
+            .map(|n| {
+                let name = n["metadata"]["name"].as_str().unwrap_or_default().to_string();
+                let status = &n["status"];
+                let ready = status["conditions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["type"] == "Ready" && c["status"] == "True");
+                let allocatable = |what: &str| status["allocatable"][what].as_str();
+                let roles = n["metadata"]["labels"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|labels| labels.keys())
+                    .filter_map(|k| k.strip_prefix("node-role.kubernetes.io/"))
+                    .map(str::to_string)
+                    .collect();
+                let usage = metrics.as_ref().and_then(|m| m.get(&name));
+                NodeSummary {
+                    ready,
+                    roles,
+                    kubelet_version: status["nodeInfo"]["kubeletVersion"].as_str().unwrap_or_default().to_string(),
+                    cpu_allocatable: allocatable("cpu").map(parse_cpu).unwrap_or(0.0),
+                    memory_allocatable: allocatable("memory").map(parse_memory).unwrap_or(0.0),
+                    cpu_usage: usage.map(|u| u.0),
+                    memory_usage: usage.map(|u| u.1),
+                    pods: per_node.get(&name).copied().unwrap_or(0),
+                    name,
+                }
+            })
+            .collect()
+    });
 
     let cpu_allocatable = nodes.iter().map(|n| n.cpu_allocatable).sum();
     let memory_allocatable = nodes.iter().map(|n| n.memory_allocatable).sum();
@@ -812,166 +819,31 @@ pub async fn cluster_overview(cluster: State<'_, ClusterState>) -> AppResult<Ove
     })
 }
 
-// ---------------------------------------------------------------------------
-// Resource lists
-// ---------------------------------------------------------------------------
-
-async fn list_namespaced<K>(client: Client, namespace: Option<&str>) -> AppResult<Vec<Value>>
-where
-    K: Resource<Scope = k8s_openapi::NamespaceResourceScope>
-        + Clone
-        + DeserializeOwned
-        + Serialize
-        + std::fmt::Debug,
-    <K as Resource>::DynamicType: Default,
-{
-    let api: Api<K> = match namespace {
-        Some(ns) => Api::namespaced(client, ns),
-        None => Api::all(client),
-    };
-    let list = api.list(&ListParams::default()).await?;
-    list.items
-        .into_iter()
-        .map(|mut item| {
-            // Large and not useful for display.
-            item.meta_mut().managed_fields = None;
-            serde_json::to_value(item).map_err(|e| AppError::Other(e.to_string()))
-        })
-        .collect()
-}
-
-/// `kubectl apply` keeps a full copy of the object here, values included.
-const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
-
-/// A ConfigMap or Secret for a list: its metadata and the name and size of
-/// each key, never the values. For Secrets that keeps them out of the
-/// webview; for both it keeps large payloads out of a table that only shows
-/// names and sizes.
-fn key_summary(
-    mut meta: kube::api::ObjectMeta,
-    type_: Option<String>,
-    immutable: Option<bool>,
-    keys: impl IntoIterator<Item = (String, usize)>,
-) -> Value {
-    meta.managed_fields = None;
-    if let Some(annotations) = meta.annotations.as_mut() {
-        annotations.remove(LAST_APPLIED);
-    }
-    let mut keys: Vec<(String, usize)> = keys.into_iter().collect();
-    keys.sort();
-    serde_json::json!({
-        "metadata": meta,
-        "type": type_,
-        "immutable": immutable.unwrap_or(false),
-        "keys": keys.into_iter().map(|(name, bytes)| serde_json::json!({ "name": name, "bytes": bytes })).collect::<Vec<_>>(),
-    })
-}
-
-fn namespaced_api<K>(client: Client, namespace: Option<&str>) -> Api<K>
-where
-    K: Resource<Scope = k8s_openapi::NamespaceResourceScope>,
-    <K as Resource>::DynamicType: Default,
-{
-    match namespace {
-        Some(ns) => Api::namespaced(client, ns),
-        None => Api::all(client),
-    }
-}
-
-async fn list_config_maps(client: Client, namespace: Option<&str>) -> AppResult<Vec<Value>> {
-    let list = namespaced_api::<ConfigMap>(client, namespace).list(&ListParams::default()).await?;
-    Ok(list
-        .items
-        .into_iter()
-        .map(|c| {
-            let text = c.data.unwrap_or_default().into_iter().map(|(k, v)| (k, v.len()));
-            let binary = c.binary_data.unwrap_or_default().into_iter().map(|(k, v)| (k, v.0.len()));
-            key_summary(c.metadata, None, c.immutable, text.chain(binary))
-        })
-        .collect())
-}
-
-async fn list_secrets(client: Client, namespace: Option<&str>) -> AppResult<Vec<Value>> {
-    let list = namespaced_api::<Secret>(client, namespace).list(&ListParams::default()).await?;
-    Ok(list
-        .items
-        .into_iter()
-        .map(|s| {
-            let keys = s.data.unwrap_or_default().into_iter().map(|(k, v)| (k, v.0.len()));
-            key_summary(s.metadata, s.type_, s.immutable, keys)
-        })
-        .collect())
-}
-
-/// Lists one kind of resource as raw Kubernetes JSON objects (ConfigMaps and
-/// Secrets as key summaries without values). `namespace: None`
-/// means all namespaces.
-#[tauri::command]
-pub async fn list_resources(
-    cluster: State<'_, ClusterState>,
-    kind: String,
-    namespace: Option<String>,
-) -> AppResult<Vec<Value>> {
-    let client = cluster.client().await?;
-    let ns = namespace.as_deref().filter(|n| !n.is_empty());
-    match kind.as_str() {
-        "pods" => list_namespaced::<Pod>(client, ns).await,
-        "deployments" => list_namespaced::<Deployment>(client, ns).await,
-        "statefulsets" => list_namespaced::<StatefulSet>(client, ns).await,
-        "daemonsets" => list_namespaced::<DaemonSet>(client, ns).await,
-        "replicasets" => list_namespaced::<ReplicaSet>(client, ns).await,
-        "jobs" => list_namespaced::<Job>(client, ns).await,
-        "cronjobs" => list_namespaced::<CronJob>(client, ns).await,
-        "services" => list_namespaced::<Service>(client, ns).await,
-        "ingresses" => list_namespaced::<Ingress>(client, ns).await,
-        "networkpolicies" => list_namespaced::<NetworkPolicy>(client, ns).await,
-        "endpointslices" => list_namespaced::<EndpointSlice>(client, ns).await,
-        "configmaps" => list_config_maps(client, ns).await,
-        "secrets" => list_secrets(client, ns).await,
-        "horizontalpodautoscalers" => list_namespaced::<HorizontalPodAutoscaler>(client, ns).await,
-        "persistentvolumeclaims" => list_namespaced::<PersistentVolumeClaim>(client, ns).await,
-        // Cluster-scoped: the namespace does not apply.
-        "persistentvolumes" => {
-            let list = Api::<PersistentVolume>::all(client).list(&ListParams::default()).await?;
-            list.items
-                .into_iter()
-                .map(|mut item| {
-                    item.meta_mut().managed_fields = None;
-                    serde_json::to_value(item).map_err(|e| AppError::Other(e.to_string()))
-                })
-                .collect()
-        }
-        "namespaces" => {
-            let list = Api::<Namespace>::all(client).list(&ListParams::default()).await?;
-            Ok(list.items.into_iter().map(|n| Value::String(n.name_any())).collect())
-        }
-        other => Err(AppError::Invalid(format!("unsupported resource kind: {other}"))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn key_summaries_carry_no_values() {
-        let secret: Secret = serde_json::from_value(serde_json::json!({
-            "metadata": {
-                "name": "db",
-                "annotations": { LAST_APPLIED: "{\"data\":{\"password\":\"aHVudGVyMg==\"}}", "team": "payments" },
-            },
-            "type": "Opaque",
-            "data": { "password": "aHVudGVyMg==", "user": "YWRtaW4=" },
-        }))
-        .unwrap();
-        let keys = secret.data.clone().unwrap().into_iter().map(|(k, v)| (k, v.0.len()));
-        let summary = key_summary(secret.metadata, secret.type_, secret.immutable, keys);
-        let text = summary.to_string();
-        assert!(!text.contains("aHVudGVyMg") && !text.contains("hunter2"), "{text}");
-        assert_eq!(summary["keys"], serde_json::json!([{ "name": "password", "bytes": 7 }, { "name": "user", "bytes": 5 }]));
-        assert_eq!(summary["metadata"]["annotations"], serde_json::json!({ "team": "payments" }));
-        assert_eq!(summary["type"], "Opaque");
-        assert_eq!(summary["immutable"], false);
+    fn counts_pods_by_phase_node_and_namespace() {
+        let pods = vec![
+            serde_json::json!({ "metadata": { "namespace": "shop" }, "spec": { "nodeName": "a" }, "status": { "phase": "Running" } }),
+            serde_json::json!({
+                "metadata": { "namespace": "shop" },
+                "spec": { "nodeName": "a" },
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [{ "state": { "waiting": { "reason": "CrashLoopBackOff" } } }],
+                },
+            }),
+            serde_json::json!({ "metadata": { "namespace": "jobs" }, "status": { "phase": "Pending" } }),
+        ];
+        let mut per_ns = BTreeMap::from([("empty".to_string(), (0, 0))]);
+        let (counts, per_node) = count_pods(pods.iter(), &mut per_ns);
+        assert_eq!((counts.total, counts.running, counts.pending, counts.unhealthy), (3, 2, 1, 1));
+        assert_eq!(per_node.get("a"), Some(&2));
+        assert_eq!(per_ns.get("shop"), Some(&(2, 2)));
+        assert_eq!(per_ns.get("jobs"), Some(&(1, 0)));
+        assert_eq!(per_ns.get("empty"), Some(&(0, 0)));
     }
 
     #[test]

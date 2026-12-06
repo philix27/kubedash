@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useReload } from "@/hooks/use-reload";
 import { useTabActive } from "@/hooks/use-tab-active";
 import { cachedFetch, peekCache } from "@/lib/cache";
+import { onResourcesChanged } from "@/lib/cluster";
 import { errorMessage } from "@/lib/credentials";
 
 export const REFRESH_MS = 10_000;
@@ -10,9 +11,8 @@ export const REFRESH_MS = 10_000;
 interface PollingState<T> {
   data: T | undefined;
   error: string | null;
+  /** No data yet and a request is on its way. Background refreshes don't count. */
   loading: boolean;
-  /** When `data` was last fetched successfully. */
-  updatedAt: Date | null;
   /** Fetches now, past the cache. */
   refresh: () => void;
 }
@@ -20,6 +20,8 @@ interface PollingState<T> {
 /**
  * Calls `fetcher` now, whenever `deps` change, and every `intervalMs`.
  * Keeps the last good data visible while a refresh is in flight or fails.
+ * A refresh that brings back the same data (the very same value) causes no
+ * re-render.
  * Pauses while its tab is in the background or the window is hidden, and
  * refreshes on return if the data is older than one interval. Also refreshes
  * on ⌘R / Ctrl+R.
@@ -29,6 +31,8 @@ interface PollingState<T> {
  * one request per interval, and a copy another view just fetched is reused.
  * ⌘R and `refresh()` always ask the cluster. `fetcher` is told whether the
  * call is such a forced one, for fetchers that use the cache themselves.
+ * A key of a resource list also refreshes the moment the cluster reports a
+ * change to that list.
  */
 export function usePolling<T>(
   fetcher: (force: boolean) => Promise<T>,
@@ -39,7 +43,8 @@ export function usePolling<T>(
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+  // Whether data is on screen, so a background refresh doesn't flip `loading`.
+  const hasData = useRef(false);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
   const keyRef = useRef(cacheKey);
@@ -55,7 +60,7 @@ export function usePolling<T>(
     async (force: boolean) => {
       const id = ++requestId.current;
       lastRun.current = Date.now();
-      setLoading(true);
+      if (!hasData.current) setLoading(true);
       try {
         const key = keyRef.current;
         const result = key
@@ -63,9 +68,9 @@ export function usePolling<T>(
             await cachedFetch(key, () => fetcherRef.current(force), force ? 0 : intervalMs / 2)
           : await fetcherRef.current(force);
         if (id !== requestId.current) return;
+        hasData.current = true;
         setData(result);
         setError(null);
-        setUpdatedAt(new Date((key && peekCache(key)?.at) || Date.now()));
       } catch (err) {
         if (id !== requestId.current) return;
         setError(errorMessage(err));
@@ -79,8 +84,8 @@ export function usePolling<T>(
   useEffect(() => {
     // Show the last copy straight away; `run` replaces it if it is too old.
     const cached = cacheKey ? peekCache<T>(cacheKey) : undefined;
+    hasData.current = cached !== undefined;
     setData(cached?.value);
-    setUpdatedAt(cached ? new Date(cached.at) : null);
     run(false);
 
     // The next refresh is due one interval after the data arrived (or after
@@ -110,15 +115,30 @@ export function usePolling<T>(
   const refresh = useCallback(() => run(true), [run]);
   useReload(refresh);
 
+  // The cluster reported a change to this list: show it now, or on return
+  // if this view is in the background.
+  const missed = useRef(false);
+  useEffect(() => {
+    if (!cacheKey) return;
+    return onResourcesChanged(cacheKey, () => {
+      if (activeRef.current && !document.hidden) run(true);
+      else missed.current = true;
+    });
+  }, [cacheKey, run]);
+
   // Back in view (tab or window): catch up if a refresh was skipped.
   useEffect(() => {
     const catchUp = () => {
-      if (activeRef.current && !document.hidden && Date.now() - lastRun.current >= intervalMs) run(false);
+      if (!activeRef.current || document.hidden) return;
+      if (missed.current) {
+        missed.current = false;
+        run(true);
+      } else if (Date.now() - lastRun.current >= intervalMs) run(false);
     };
     catchUp();
     document.addEventListener("visibilitychange", catchUp);
     return () => document.removeEventListener("visibilitychange", catchUp);
   }, [active, intervalMs, run]);
 
-  return { data, error, loading, updatedAt, refresh };
+  return { data, error, loading, refresh };
 }
