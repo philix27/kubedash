@@ -3,8 +3,9 @@
 //! - The key list (names and sizes) is available in every namespace, like the
 //!   Secrets list itself.
 //! - A value is sent to the webview only for the one key asked for, and only
-//!   in dev namespaces, the same rule as revealing a pod's secret variables.
-//! - Changing a value is also dev-only and happens only after the Mac's owner
+//!   in dev and staging namespaces, the same rule as revealing a pod's secret
+//!   variables.
+//! - Changing a value has the same limit and happens only after the Mac's owner
 //!   authenticates (Touch ID or password). That check lives in the command
 //!   that writes, so the webview can't skip it.
 
@@ -25,7 +26,7 @@ use crate::{
     cluster::ClusterState,
     envedit::{controller_of, managed_by},
     error::{AppError, AppResult},
-    pods::is_dev_namespace,
+    pods::is_dev_or_staging,
 };
 
 #[derive(Debug, Serialize)]
@@ -48,8 +49,8 @@ pub struct SecretDetail {
     /// Tool that appears to manage the Secret and may overwrite manual edits.
     pub managed_by: Option<String>,
     pub keys: Vec<SecretKey>,
-    /// Values can be shown and changed here (a dev namespace).
-    pub dev: bool,
+    /// Values can be shown and changed here (a dev or staging namespace).
+    pub values_allowed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,12 +73,12 @@ async fn get_secret(client: Client, namespace: &str, name: &str) -> AppResult<(A
     Ok((api, secret))
 }
 
-fn require_dev(namespace: &str, what: &str) -> AppResult<()> {
-    if is_dev_namespace(namespace) {
+fn require_allowed(namespace: &str, what: &str) -> AppResult<()> {
+    if is_dev_or_staging(namespace) {
         Ok(())
     } else {
         Err(AppError::Forbidden(format!(
-            "Secret values can only be {what} in dev namespaces (namespace name containing \"dev\"); {namespace} is not one."
+            "Secret values can only be {what} in dev and staging namespaces (a name part that is \"dev\" or \"staging\"); {namespace} is not one."
         )))
     }
 }
@@ -109,13 +110,13 @@ pub async fn secret_detail(
             .into_iter()
             .map(|(name, value)| SecretKey { name, bytes: value.0.len() })
             .collect(),
-        dev: is_dev_namespace(&namespace),
+        values_allowed: is_dev_or_staging(&namespace),
         name,
         namespace,
     })
 }
 
-/// The value of one key. Dev namespaces only.
+/// The value of one key. Dev and staging namespaces only.
 #[tauri::command]
 pub async fn reveal_secret_key(
     cluster: State<'_, ClusterState>,
@@ -123,7 +124,7 @@ pub async fn reveal_secret_key(
     name: String,
     key: String,
 ) -> AppResult<SecretValue> {
-    require_dev(&namespace, "shown")?;
+    require_allowed(&namespace, "shown")?;
     let (_, secret) = get_secret(cluster.client().await?, &namespace, &name).await?;
     let data = secret.data.unwrap_or_default();
     let bytes = data.get(&key).ok_or_else(|| AppError::NotFound(format!("key {key} in secret {name}")))?;
@@ -141,7 +142,7 @@ pub async fn update_secret_key(
     key: String,
     value: String,
 ) -> AppResult<bool> {
-    require_dev(&namespace, "changed")?;
+    require_allowed(&namespace, "changed")?;
     let client = cluster.client().await?;
 
     // 1. Who is asking? Nothing is read or written before this passes.
@@ -189,9 +190,10 @@ mod tests {
     }
 
     #[test]
-    fn values_are_dev_only() {
-        assert!(require_dev("payments-dev", "shown").is_ok());
-        assert!(require_dev("prod", "shown").is_err());
-        assert!(require_dev("devops", "changed").is_err());
+    fn values_are_dev_and_staging_only() {
+        assert!(require_allowed("payments-dev", "shown").is_ok());
+        assert!(require_allowed("staging", "changed").is_ok());
+        assert!(require_allowed("prod", "shown").is_err());
+        assert!(require_allowed("devops", "changed").is_err());
     }
 }

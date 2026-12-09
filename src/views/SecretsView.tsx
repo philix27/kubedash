@@ -142,7 +142,7 @@ function SecretSheet({ secret, onClose }: { secret: SecretRef; onClose: () => vo
     }
   }
 
-  const canEdit = !!detail?.dev && !detail.immutable;
+  const canEdit = !!detail?.valuesAllowed && !detail.immutable;
 
   return (
     <Sheet
@@ -178,14 +178,15 @@ function SecretSheet({ secret, onClose }: { secret: SecretRef; onClose: () => vo
         </SheetHeader>
 
         <div className="space-y-2 px-4 pb-3">
-          {detail && !detail.dev && (
+          {detail && !detail.valuesAllowed && (
             <p className="flex items-start gap-2 rounded-md border px-3 py-2 text-xs text-muted-foreground">
               <EyeOff className="mt-0.5 size-3.5 shrink-0" />
-              Values can only be shown and changed in dev namespaces (a name part that is “dev”, e.g. payments-dev).
+              Values can only be shown and changed in dev and staging namespaces (a name part that is “dev” or “staging”,
+              e.g. payments-dev).
               This one lists the keys only.
             </p>
           )}
-          {detail?.dev && detail.managedBy && (
+          {detail?.valuesAllowed && detail.managedBy && (
             <p className="flex items-start gap-2 rounded-md border border-[#fbb315]/40 bg-[#fbb315]/10 px-3 py-2 text-xs">
               <TriangleAlert className="mt-0.5 size-3.5 shrink-0" style={{ color: STATUS_COLORS.warning }} />
               This Secret looks managed by {detail.managedBy}. Values changed here will be overwritten on its next sync
@@ -298,7 +299,7 @@ function SecretSheet({ secret, onClose }: { secret: SecretRef; onClose: () => vo
                               <Copy />
                             </Button>
                           )}
-                          {detail.dev && (
+                          {detail.valuesAllowed && (
                             <Button
                               variant="ghost"
                               size="icon-xs"

@@ -18,7 +18,7 @@ use crate::{
     auth::{authenticate_owner, AuthOutcome},
     cluster::ClusterState,
     error::{AppError, AppResult},
-    pods::is_dev_namespace,
+    pods::is_dev_or_staging,
 };
 
 #[derive(Debug, Serialize)]
@@ -100,7 +100,7 @@ fn secret_line(name: String, secret: &str, key: &str, bytes: Option<&Vec<u8>>) -
 /// Resolves the container's environment in the order Kubernetes applies it:
 /// `envFrom` sources first, then `env` entries.
 async fn resolve(sources: &mut Sources, c: &Container, include_secrets: bool) -> AppResult<Vec<Line>> {
-    const HIDDEN: &str = "hidden outside dev namespaces";
+    const HIDDEN: &str = "hidden outside dev and staging namespaces";
     let mut lines = Vec::new();
     for from in c.env_from.iter().flatten() {
         let prefix = from.prefix.clone().unwrap_or_default();
@@ -237,7 +237,7 @@ fn write_private(path: &PathBuf, content: &str) -> std::io::Result<()> {
 /// Exports one container's environment variables to a `.env` file the user
 /// picks, after they authenticate with Touch ID or their password.
 /// Returns None when the user cancels the prompt or the save dialog.
-/// Secret values are only included in dev namespaces.
+/// Secret values are only included in dev and staging namespaces.
 #[tauri::command]
 pub async fn export_container_env(
     app: AppHandle,
@@ -266,7 +266,7 @@ pub async fn export_container_env(
     }
 
     // 2. Resolve the values.
-    let include_secrets = is_dev_namespace(&namespace);
+    let include_secrets = is_dev_or_staging(&namespace);
     let lines = resolve(&mut Sources::new(client, &namespace), &c, include_secrets).await?;
     let variables = lines.iter().filter(|l| matches!(l, Line::Value { .. })).count();
     let secrets_included = include_secrets

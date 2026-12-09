@@ -322,19 +322,38 @@ pub async fn pod_action(
 }
 
 // ---------------------------------------------------------------------------
-// Secret-backed environment variables (dev namespaces only)
+// Secret-backed environment variables (dev and staging namespaces only)
 // ---------------------------------------------------------------------------
 
 /// A namespace counts as "dev" when one of its dash-separated parts is `dev`,
 /// `develop`, `development` or `dev<digits>` (case-insensitive): `dev`,
 /// `payments-dev`, `dev2-api` match; `devops` and `prod-devices` don't.
-/// Secret reveal and env editing are only allowed in such namespaces.
 pub fn is_dev_namespace(namespace: &str) -> bool {
+    has_part(namespace, &["dev", "develop", "development"], &["dev"])
+}
+
+/// A namespace counts as "staging" by the same rule, with the parts
+/// `staging`, `stage`, `stg` or one of those followed by digits:
+/// `staging`, `payments-stg`, `stage2-api` match; `backstage` doesn't.
+pub fn is_staging_namespace(namespace: &str) -> bool {
+    has_part(namespace, &["staging", "stage", "stg"], &["staging", "stage", "stg"])
+}
+
+/// Secret reveal, secret editing and env editing are only allowed in dev and
+/// staging namespaces.
+pub fn is_dev_or_staging(namespace: &str) -> bool {
+    is_dev_namespace(namespace) || is_staging_namespace(namespace)
+}
+
+/// Whether a dash-separated part of `namespace` is one of `words`, or one of
+/// `numbered` followed by digits. Case-insensitive.
+fn has_part(namespace: &str, words: &[&str], numbered: &[&str]) -> bool {
     namespace.to_ascii_lowercase().split('-').any(|part| {
-        matches!(part, "dev" | "develop" | "development")
-            || part
-                .strip_prefix("dev")
-                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        words.contains(&part)
+            || numbered.iter().any(|prefix| {
+                part.strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            })
     })
 }
 
@@ -355,7 +374,7 @@ pub struct RevealedEnv {
 
 /// Resolves the secret-backed environment variables of one container:
 /// `env[].valueFrom.secretKeyRef` and `envFrom[].secretRef` (every key).
-/// Refused unless the pod's namespace is a dev namespace.
+/// Refused unless the pod's namespace is a dev or staging namespace.
 #[tauri::command]
 pub async fn reveal_container_secrets(
     cluster: State<'_, ClusterState>,
@@ -363,9 +382,9 @@ pub async fn reveal_container_secrets(
     name: String,
     container: String,
 ) -> AppResult<Vec<RevealedEnv>> {
-    if !is_dev_namespace(&namespace) {
+    if !is_dev_or_staging(&namespace) {
         return Err(AppError::Forbidden(format!(
-            "Secret values can only be revealed in dev namespaces (namespace name containing \"dev\"); {namespace} is not one."
+            "Secret values can only be revealed in dev and staging namespaces (a name part that is \"dev\" or \"staging\"); {namespace} is not one."
         )));
     }
 
@@ -451,7 +470,7 @@ pub async fn reveal_container_secrets(
 
 #[cfg(test)]
 mod tests {
-    use super::is_dev_namespace;
+    use super::{is_dev_namespace, is_dev_or_staging, is_staging_namespace};
 
     #[test]
     fn dev_namespace_rule() {
@@ -467,5 +486,22 @@ mod tests {
         assert!(!is_dev_namespace("prod-devices"));
         assert!(!is_dev_namespace("kube-devtools"));
         assert!(!is_dev_namespace("devx"));
+    }
+
+    #[test]
+    fn staging_namespaces() {
+        assert!(is_staging_namespace("staging"));
+        assert!(is_staging_namespace("payments-stg"));
+        assert!(is_staging_namespace("Stage2-api"));
+        assert!(is_staging_namespace("staging1"));
+        assert!(!is_staging_namespace("backstage"));
+        assert!(!is_staging_namespace("stagingx"));
+        assert!(!is_staging_namespace("prod"));
+        assert!(!is_staging_namespace("dev"));
+
+        assert!(is_dev_or_staging("dev"));
+        assert!(is_dev_or_staging("payments-staging"));
+        assert!(!is_dev_or_staging("prod"));
+        assert!(!is_dev_or_staging("default"));
     }
 }
