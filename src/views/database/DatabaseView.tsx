@@ -104,7 +104,14 @@ function TableIcon({ kind, className }: { kind: string; className?: string }) {
  * A database tab: connects on mount (reusing an open session) and shows the
  * server as a tree of databases, schemas and tables.
  */
-export function DatabaseView({ connection }: { connection: DbConnection }) {
+export function DatabaseView({
+  connection,
+  reconnect = 0,
+}: {
+  connection: DbConnection;
+  /** A new value connects again (the session was closed), keeping the view's state. */
+  reconnect?: number;
+}) {
   const [session, setSession] = useState<DbSessionInfo | null>(null);
   const [databases, setDatabases] = useState<DatabaseInfo[] | null>(null);
   const [nodes, setNodes] = useState<Record<string, DbNode>>({});
@@ -214,6 +221,16 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection.id]);
   useReload(load);
+
+  // Counts reconnects that finished, so open tables load again over the new session.
+  const [epoch, setEpoch] = useState(0);
+  const lastReconnect = useRef(reconnect);
+  useEffect(() => {
+    if (reconnect === lastReconnect.current) return;
+    lastReconnect.current = reconnect;
+    load().then(() => setEpoch((e) => e + 1));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reconnect]);
 
   const q = filter.trim().toLowerCase();
   /** The tree as shown: what the filter leaves, user databases before the server's own. */
@@ -457,6 +474,7 @@ export function DatabaseView({ connection }: { connection: DbConnection }) {
                   database={o.database}
                   table={fresh(o)}
                   active={o.id === activeTab}
+                  epoch={epoch}
                   sqlEditor={
                     o.id === activeTab && (
                       <QueryEditor
@@ -1158,8 +1176,11 @@ function TableDetail({
   database,
   table,
   active,
+  epoch,
   sqlEditor,
 }: {
+  /** Changes after a reconnect: the data is loaded again. */
+  epoch: number;
   connectionId: number;
   engine: DbEngine;
   database: string;
@@ -1209,7 +1230,7 @@ function TableDetail({
     setPreview(null);
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, database, table.schema, table.name, limit]);
+  }, [connectionId, database, table.schema, table.name, limit, epoch]);
   useReload(() => {
     if (active) load();
   });

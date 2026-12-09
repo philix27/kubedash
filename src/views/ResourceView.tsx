@@ -50,11 +50,18 @@ const namespaceColumn: Column<Obj> = {
   sortValue: (i) => i.metadata?.namespace ?? "",
 };
 
+/** A filter to start with (as the app-wide search sets). A new `n` applies it again. */
+export interface Find {
+  query: string;
+  n: number;
+}
+
 export function ResourceView({
   kind,
   namespace,
   onSelect,
   rowActions,
+  find,
 }: {
   kind: ResourceKind;
   namespace?: string;
@@ -62,6 +69,7 @@ export function ResourceView({
   onSelect?: (item: Obj) => void;
   /** Per-row actions (e.g. a ⋯ menu), shown in a last column. */
   rowActions?: (item: Obj) => ReactNode;
+  find?: Find;
 }) {
   const def = RESOURCE_DEFS[kind];
   // Cluster-wide kinds ignore the selected namespace.
@@ -72,7 +80,12 @@ export function ResourceView({
     refreshInterval(kind),
     resourcesKey(kind, namespace),
   );
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(find?.query ?? "");
+  const [applied, setApplied] = useState(find?.n);
+  if (find && find.n !== applied) {
+    setApplied(find.n);
+    setQuery(find.query);
+  }
   const [sort, setSort] = useState<{ col: number; desc: boolean }>({ col: 0, desc: false });
 
   const columns: Column<Obj>[] = useMemo(

@@ -31,6 +31,7 @@ import {
   RefreshCw,
   Rows2,
   ScrollText,
+  Search,
   Share2,
   Square,
   SquarePlus,
@@ -40,6 +41,7 @@ import {
 import type { Pod } from "kubernetes-types/core/v1";
 
 import { NamespaceSwitcher } from "@/components/namespace-switcher";
+import { SearchPalette, type ResourceHit, type SearchItem } from "@/components/search-palette";
 import { SettingsMenu } from "@/components/settings-menu";
 import { TabBar, type TabBarItem } from "@/components/tab-bar";
 import { Badge } from "@/components/ui/badge";
@@ -74,7 +76,7 @@ import { cn } from "@/lib/utils";
 import { LogsView } from "@/views/LogsView";
 import { OverviewView } from "@/views/OverviewView";
 import { PortMappingsView } from "@/views/PortMappingsView";
-import { ResourceTabsView, type ResourceTab } from "@/views/ResourceTabsView";
+import { ResourceTabsView, type ResourceTab, type TabFocus } from "@/views/ResourceTabsView";
 import { ResourceView } from "@/views/ResourceView";
 import { SecretsView } from "@/views/SecretsView";
 import { ApiDocView } from "@/views/apidocs/ApiDocView";
@@ -106,7 +108,7 @@ const RESOURCE_TABS: Partial<Record<ViewId, ResourceTab[]>> = {
   ],
   configuration: [
     { kind: "configmaps", label: "Config" },
-    { id: "secrets", label: "Secrets", render: (namespace) => <SecretsView namespace={namespace} /> },
+    { id: "secrets", label: "Secrets", render: (namespace, find) => <SecretsView namespace={namespace} find={find} /> },
     { kind: "horizontalpodautoscalers", label: "Autoscalers" },
   ],
   storage: [
@@ -148,6 +150,28 @@ const NAV: { section: string | null; items: NavItem[] }[] = [
 ];
 const NAV_ITEMS = NAV.flatMap((g) => g.items);
 
+/** The Pods page's tabs; its lists are built where the page is drawn. */
+const POD_TABS = [
+  { id: "pods", label: "Pods" },
+  { id: "deployments", label: "Deployments" },
+];
+
+/** Every tab inside a page, for the search: "Networking › Services". */
+const SUB_PAGES: { view: ViewId; sub: string; label: string }[] = [
+  ...POD_TABS.map((t) => ({ view: "pods" as ViewId, sub: t.id, label: t.label })),
+  ...Object.entries(RESOURCE_TABS).flatMap(([view, subs]) =>
+    subs.map((t) => ({ view: view as ViewId, sub: "kind" in t ? t.kind : t.id, label: t.label })),
+  ),
+];
+
+/** The page and tab that list a kind of resource. */
+function pageOf(kind: ResourceKind): { view: ViewId; sub?: string } {
+  const page = SUB_PAGES.find((p) => p.sub === kind);
+  return page ? { view: page.view, sub: page.sub } : { view: kind };
+}
+
+let nextFocus = 0;
+
 const ALL = "__all__";
 const SIDEBAR_KEY = "kubedash.sidebarCollapsed";
 
@@ -156,7 +180,7 @@ const SIDEBAR_KEY = "kubedash.sidebarCollapsed";
 // ---------------------------------------------------------------------------
 
 export type TabContent =
-  | { kind: "view"; view: ViewId; pod?: PodRef }
+  | { kind: "view"; view: ViewId; pod?: PodRef; /** Set by the search: the tab to show, and its filter. */ focus?: TabFocus }
   | { kind: "database"; connectionId: number }
   | { kind: "apidoc"; docId: number };
 
@@ -193,6 +217,8 @@ const MIN_RATIO = 0.2;
 const TAB_BAR_HEIGHT = "2.5rem";
 
 let nextTabId = 0;
+/** Tabs are numbered as they open; panels are drawn in that order whatever the bar's order. */
+const tabSeq = (t: Tab) => Number(t.id.slice(4));
 const newTab = (content: TabContent, pane: PaneId): Tab => ({ id: `tab-${++nextTabId}`, content, pane });
 
 const paneTabs = (l: Layout, pane: PaneId) => l.tabs.filter((t) => t.pane === pane);
@@ -355,6 +381,7 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
     return { tabs: [first], panes: ["a"], active: { a: first.id }, focused: "a", direction: "row", ratio: 0.5 };
   });
   const { tabs } = layout;
+  const panels = useMemo(() => [...tabs].sort((a, b) => tabSeq(a) - tabSeq(b)), [tabs]);
   const isSplit = layout.panes.length > 1;
   const focused = layout.panes.includes(layout.focused) ? layout.focused : layout.panes[0];
   /** The tab the sidebar reflects and acts on: the focused pane's selected one. */
@@ -419,6 +446,23 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
     }
   }
 
+  /** Moves a tab to `index` among the tabs of its pane. */
+  function reorderTab(id: string, index: number) {
+    setLayout((l) => {
+      const tab = l.tabs.find((t) => t.id === id);
+      if (!tab) return l;
+      const mine = paneTabs(l, tab.pane);
+      const from = mine.indexOf(tab);
+      if (from === index || index < 0 || index >= mine.length) return l;
+      const next = [...mine];
+      next.splice(from, 1);
+      next.splice(index, 0, tab);
+      // The pane's tabs keep the slots they had in the flat list.
+      let i = 0;
+      return { ...l, tabs: l.tabs.map((t) => (t.pane === tab.pane ? next[i++] : t)) };
+    });
+  }
+
   /** Splits the content area, or turns an existing split the other way. */
   function split(direction: SplitDirection) {
     setLayout((l) => {
@@ -477,6 +521,8 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
   });
   // Bumped when a connection is edited, to reconnect its open tab.
   const [revisions, setRevisions] = useState<Record<number, number>>({});
+  // Bumped by "Reconnect": the open tab connects again and keeps its state.
+  const [reconnects, setReconnects] = useState<Record<number, number>>({});
 
   const loadDatabases = useCallback(async () => {
     try {
@@ -498,6 +544,19 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
     const existing = tabs.find((t) => t.content.kind === "database" && t.content.connectionId === c.id);
     if (existing) selectTab(existing.pane, existing.id);
     else openTab({ kind: "database", connectionId: c.id });
+  }
+
+  /** Drops the database's session and tunnel and connects again. */
+  async function reconnectDatabase(c: DbConnection) {
+    try {
+      await closeDatabase(c.id);
+    } catch (err) {
+      toast.error(`Could not reconnect ${c.name}`, { description: errorMessage(err) });
+      return;
+    }
+    // An open tab connects again in place; otherwise opening one connects.
+    if (openDbIds.has(c.id)) setReconnects((r) => ({ ...r, [c.id]: (r[c.id] ?? 0) + 1 }));
+    openDatabaseTab(c);
   }
 
   async function removeDatabase(c: DbConnection) {
@@ -565,16 +624,44 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
   // Collapsible; the choice is remembered across sessions.
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem(SIDEBAR_KEY) === "1");
   useEffect(() => localStorage.setItem(SIDEBAR_KEY, collapsed ? "1" : "0"), [collapsed]);
+
+  // --- Search and settings ------------------------------------------------
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // --- Shortcuts (⌘ on macOS, Ctrl elsewhere) -----------------------------
+  const shortcuts: Record<string, () => void> = {
+    k: () => setSettingsOpen((o) => !o),
+    "shift+k": () => setSearchOpen((o) => !o),
+    b: () => setCollapsed((c) => !c),
+    l: () => navigate({ kind: "view", view: "logs" }),
+    p: () => navigate({ kind: "view", view: "pods" }),
+  };
+  // The listener is added once; it runs the handlers of the latest render.
+  const shortcutsRef = useRef(shortcuts);
+  shortcutsRef.current = shortcuts;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        setCollapsed((c) => !c);
-      }
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.repeat) return;
+      const run = shortcutsRef.current[`${e.shiftKey ? "shift+" : ""}${e.key.toLowerCase()}`];
+      if (!run) return;
+      // Also keeps the webview from acting on the key (⌘P would print).
+      e.preventDefault();
+      run();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  function openResource(hit: ResourceHit, inNewTab: boolean) {
+    if (hit.kind === "pods") {
+      navigate({ kind: "view", view: "pods", pod: { namespace: hit.namespace ?? "default", name: hit.name } }, inNewTab);
+      return;
+    }
+    // The list it is in, filtered to its name.
+    const { view, sub } = pageOf(hit.kind);
+    navigate({ kind: "view", view, focus: { sub, query: hit.name, n: ++nextFocus } }, inNewTab);
+  }
 
   // --- Rendering helpers --------------------------------------------------
   function tabItem(tab: Tab): TabBarItem {
@@ -591,6 +678,58 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
     const nav = NAV_ITEMS.find((i) => i.id === c.view)!;
     return { id: tab.id, label: nav.label, icon: nav.icon };
   }
+
+  // What the search offers besides cluster resources. Built only while it is open.
+  const searchItems: SearchItem[] = !searchOpen
+    ? []
+    : [
+        ...tabs.map((tab): SearchItem => {
+          const item = tabItem(tab);
+          return {
+            id: `tab:${tab.id}`,
+            group: "Open tabs",
+            label: item.label,
+            detail: isSplit ? (layout.panes[0] === tab.pane ? "first pane" : "second pane") : undefined,
+            icon: item.icon,
+            onSelect: () => selectTab(tab.pane, tab.id),
+          };
+        }),
+        ...NAV_ITEMS.map((nav): SearchItem => ({
+          id: `page:${nav.id}`,
+          group: "Pages",
+          label: nav.label,
+          icon: nav.icon,
+          onSelect: (inNewTab) => navigate({ kind: "view", view: nav.id }, inNewTab),
+        })),
+        ...SUB_PAGES.map((page): SearchItem => {
+          const nav = NAV_ITEMS.find((i) => i.id === page.view)!;
+          return {
+            id: `page:${page.view}:${page.sub}`,
+            group: "Pages",
+            label: page.label,
+            detail: nav.label,
+            icon: nav.icon,
+            onSelect: (inNewTab) =>
+              navigate({ kind: "view", view: page.view, focus: { sub: page.sub, n: ++nextFocus } }, inNewTab),
+          };
+        }),
+        ...(showDatabases ? databases : []).map((db): SearchItem => ({
+          id: `db:${db.id}`,
+          group: "Databases",
+          label: db.name,
+          detail: `${ENGINE_LABEL[db.engine]} · ${dbLocation(db)}`,
+          icon: Database,
+          onSelect: () => openDatabaseTab(db),
+        })),
+        ...apiDocs.map((d): SearchItem => ({
+          id: `doc:${d.id}`,
+          group: "API docs",
+          label: d.name,
+          detail: d.sourceUrl ?? undefined,
+          icon: BookOpen,
+          onSelect: () => openApiDocTab(d),
+        })),
+      ];
 
   const content = active.content;
   const activeView = content.kind === "view" ? content.view : null;
@@ -617,7 +756,7 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
     if (c.kind === "database") {
       const db = databases.find((d) => d.id === c.connectionId);
       return db ? (
-        <DatabaseView key={`${db.id}:${revisions[db.id] ?? 0}`} connection={db} />
+        <DatabaseView key={`${db.id}:${revisions[db.id] ?? 0}`} connection={db} reconnect={reconnects[db.id] ?? 0} />
       ) : (
         <p className="p-6 text-sm text-muted-foreground">This database connection no longer exists.</p>
       );
@@ -650,10 +789,10 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
               // Built here, not in RESOURCE_TABS: a pod row opens in this tab.
               <ResourceTabsView
                 namespace={ns}
+                focus={c.focus}
                 tabs={[
                   {
-                    id: "pods",
-                    label: "Pods",
+                    ...POD_TABS[0],
                     render: (namespace) => (
                       <ResourceView
                         kind="pods"
@@ -669,9 +808,13 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
                 ]}
               />
             ) : RESOURCE_TABS[c.view] ? (
-              <ResourceTabsView tabs={RESOURCE_TABS[c.view]!} namespace={ns} />
+              <ResourceTabsView tabs={RESOURCE_TABS[c.view]!} namespace={ns} focus={c.focus} />
             ) : (
-              <ResourceView kind={c.view as ResourceKind} namespace={ns} />
+              <ResourceView
+                kind={c.view as ResourceKind}
+                namespace={ns}
+                find={c.focus?.query !== undefined ? { query: c.focus.query, n: c.focus.n } : undefined}
+              />
             )}
           </div>
           </TabActiveContext.Provider>
@@ -812,6 +955,9 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
                         <DropdownMenuItem onClick={() => openDatabaseTab(db)}>
                           <Database /> Open
                         </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => reconnectDatabase(db)}>
+                          <RefreshCw /> Reconnect
+                        </DropdownMenuItem>
                         <DropdownMenuItem onClick={() => setDbDialog({ open: true, existing: db })}>
                           <Pencil /> Edit
                         </DropdownMenuItem>
@@ -930,7 +1076,15 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
           </nav>
 
           <div className={cn("flex gap-1 border-t p-2", collapsed ? "flex-col items-center" : "items-center")}>
-            <SettingsMenu />
+            <SettingsMenu open={settingsOpen} onOpenChange={setSettingsOpen} tooltipSide={collapsed ? "right" : "top"} />
+            <Tooltip>
+              <TooltipTrigger
+                render={<Button variant="ghost" size="icon" onClick={() => setSearchOpen(true)} aria-label="Search" />}
+              >
+                <Search />
+              </TooltipTrigger>
+              <TooltipContent side={collapsed ? "right" : "top"}>Search (⌘⇧K)</TooltipContent>
+            </Tooltip>
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -989,6 +1143,7 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
                   onClose={closeTab}
                   onNew={() => openTab({ kind: "view", view: "overview" }, pane)}
                   onOpenInWindow={openInWindow}
+                  onReorder={reorderTab}
                   trailing={
                     topRight && (
                       <>
@@ -1011,8 +1166,10 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
               pane's selected one is visible. Hidden tabs keep their layout (and
               so their scroll positions) and pause polling via TabActiveContext.
               Tabs are positioned over their pane instead of nested in it, so
-              changing the split never remounts them. */}
-          {tabs.map((tab) => {
+              changing the split never remounts them; and drawn in the order
+              they were opened, so reordering the bar never moves a panel in
+              the page (which would reset its scroll positions). */}
+          {panels.map((tab) => {
             const isActive = activeTab(layout, tab.pane).id === tab.id;
             const rect = paneRect(layout, tab.pane);
             const second = isSplit && layout.panes[1] === tab.pane;
@@ -1077,6 +1234,14 @@ export function DashboardPage({ credential, cluster, onDisconnect, opened }: Das
         </div>
       </main>
 
+      <SearchPalette
+        open={searchOpen}
+        onOpenChange={setSearchOpen}
+        items={searchItems}
+        namespace={ns}
+        resourceIcon={Box}
+        onOpenResource={openResource}
+      />
       <DbConnectionDialog
         open={dbDialog.open}
         onOpenChange={(open) => setDbDialog((d) => ({ ...d, open }))}

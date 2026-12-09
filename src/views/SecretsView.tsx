@@ -13,7 +13,7 @@ import { formatBytes } from "@/lib/cluster";
 import { errorMessage } from "@/lib/credentials";
 import { revealSecretKey, secretDetail, updateSecretKey, type SecretDetail, type SecretValue } from "@/lib/pods";
 import { cn } from "@/lib/utils";
-import { ResourceView } from "@/views/ResourceView";
+import { ResourceView, type Find } from "@/views/ResourceView";
 
 const mono = "font-mono text-xs";
 
@@ -23,13 +23,14 @@ interface SecretRef {
 }
 
 /** The Secrets list; clicking a row opens that Secret's keys in a sheet. */
-export function SecretsView({ namespace }: { namespace?: string }) {
+export function SecretsView({ namespace, find }: { namespace?: string; find?: Find }) {
   const [open, setOpen] = useState<SecretRef | null>(null);
   return (
     <>
       <ResourceView
         kind="secrets"
         namespace={namespace}
+        find={find}
         onSelect={(s) =>
           s.metadata?.name && setOpen({ namespace: s.metadata.namespace ?? "default", name: s.metadata.name })
         }
