@@ -64,21 +64,25 @@ export interface RevealedEnv {
   fromEnvFrom: boolean;
 }
 
+const hasPart = (namespace: string, pattern: RegExp) => namespace.toLowerCase().split("-").some((p) => pattern.test(p));
+
 /**
  * Same rule as the Rust side (which enforces it): a dash-separated part of the
  * name is `dev`, `develop`, `development` or `dev<digits>`. Only used to decide
  * what the UI offers.
  */
-export const isDevNamespace = (namespace: string) =>
-  namespace
-    .toLowerCase()
-    .split("-")
-    .some((part) => /^(dev|develop|development|dev\d+)$/.test(part));
+export const isDevNamespace = (namespace: string) => hasPart(namespace, /^(dev|develop|development|dev\d+)$/);
+
+/** Likewise for staging: a part is `staging`, `stage` or `stg`, with or without digits after it. */
+export const isStagingNamespace = (namespace: string) => hasPart(namespace, /^(staging|stage|stg)\d*$/);
+
+/** Where secret values can be shown and changed, and a pod's environment edited. */
+export const isDevOrStaging = (namespace: string) => isDevNamespace(namespace) || isStagingNamespace(namespace);
 
 export const revealContainerSecrets = (pod: PodRef, container: string) =>
   invoke<RevealedEnv[]>("reveal_container_secrets", { ...pod, container });
 
-// --- environment editing (dev namespaces only) -----------------------------
+// --- environment editing (dev and staging namespaces only) -----------------------------
 
 export interface EnvEditTarget {
   kind: "Deployment" | "StatefulSet" | "DaemonSet";
@@ -148,7 +152,7 @@ export type PodAction = "restart" | "stop";
 export const podAction = ({ namespace, name }: PodRef, action: PodAction, force = false) =>
   invoke<{ replacedBy: string | null }>("pod_action", { namespace, name, action, force });
 
-// --- importing keys into a Secret (dev namespaces only) ----------------------
+// --- importing keys into a Secret (dev and staging namespaces only) ----------------------
 
 export type ImportKeyStatus = "new" | "changed" | "unchanged";
 
@@ -226,8 +230,8 @@ export interface SecretDetail {
   managedBy: string | null;
   /** Keys with the size of their value. No values. */
   keys: { name: string; bytes: number }[];
-  /** Values can be shown and changed here (a dev namespace). */
-  dev: boolean;
+  /** Values can be shown and changed here (a dev or staging namespace). */
+  valuesAllowed: boolean;
 }
 
 export interface SecretValue {
@@ -239,7 +243,7 @@ export interface SecretValue {
 export const secretDetail = (namespace: string, name: string) =>
   invoke<SecretDetail>("secret_detail", { namespace, name });
 
-/** The value of one key. Dev namespaces only. */
+/** The value of one key. Dev and staging namespaces only. */
 export const revealSecretKey = (namespace: string, name: string, key: string) =>
   invoke<SecretValue>("reveal_secret_key", { namespace, name, key });
 

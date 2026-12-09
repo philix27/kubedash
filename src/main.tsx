@@ -3,11 +3,13 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { Toaster } from "@/components/ui/sonner";
 import { installReloadShortcut } from "@/hooks/use-reload";
+import { installResourceEvents } from "@/lib/cluster";
 import { initSettings } from "@/lib/settings";
 import "./index.css";
 
 installReloadShortcut();
 initSettings();
+installResourceEvents();
 
 // No browser context menu (Reload, Inspect Element, Back...) on the app's
 // surface. Text fields and selected text keep the native menu, so Cut / Copy /

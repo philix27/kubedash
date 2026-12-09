@@ -1,4 +1,4 @@
-//! Editing a pod's environment variables (dev namespaces only).
+//! Editing a pod's environment variables (dev and staging namespaces only).
 //!
 //! A pod's env can't be changed in place, and pods are replaced all the time,
 //! so edits go to what owns the pod:
@@ -34,7 +34,7 @@ use tauri::State;
 use crate::{
     cluster::ClusterState,
     error::{AppError, AppResult},
-    pods::is_dev_namespace,
+    pods::is_dev_or_staging,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,12 +143,12 @@ pub(crate) async fn owning_workload(client: &Client, ns: &str, pod: &str) -> App
     }
 }
 
-pub(crate) fn require_dev(namespace: &str) -> AppResult<()> {
-    if is_dev_namespace(namespace) {
+pub(crate) fn require_dev_or_staging(namespace: &str) -> AppResult<()> {
+    if is_dev_or_staging(namespace) {
         Ok(())
     } else {
         Err(AppError::Forbidden(format!(
-            "Environment variables can only be edited in dev namespaces (name containing \"dev\"); {namespace} is not one."
+            "Environment variables can only be edited in dev and staging namespaces (a name part that is \"dev\" or \"staging\"); {namespace} is not one."
         )))
     }
 }
@@ -160,7 +160,7 @@ pub async fn env_edit_target(
     namespace: String,
     pod: String,
 ) -> AppResult<EditTarget> {
-    require_dev(&namespace)?;
+    require_dev_or_staging(&namespace)?;
     let client = cluster.client().await?;
     let w = owning_workload(&client, &namespace, &pod).await?;
     Ok(EditTarget {
@@ -189,7 +189,7 @@ pub struct ConfigEnv {
 /// Resolves the configmap-backed environment variables of one container:
 /// `env[].valueFrom.configMapKeyRef` and `envFrom[].configMapRef` (every key
 /// of `data`; `binaryData` is never exposed as environment). Used by the env
-/// editor, so limited to dev namespaces like editing itself.
+/// editor, so limited to dev and staging namespaces like editing itself.
 #[tauri::command]
 pub async fn container_config_values(
     cluster: State<'_, ClusterState>,
@@ -197,7 +197,7 @@ pub async fn container_config_values(
     pod: String,
     container: String,
 ) -> AppResult<Vec<ConfigEnv>> {
-    require_dev(&namespace)?;
+    require_dev_or_staging(&namespace)?;
     let client = cluster.client().await?;
     let spec = Api::<Pod>::namespaced(client.clone(), &namespace)
         .get(&pod)
@@ -404,7 +404,7 @@ pub async fn update_container_env(
     container: String,
     changes: Vec<EnvChange>,
 ) -> AppResult<EnvUpdateResult> {
-    require_dev(&namespace)?;
+    require_dev_or_staging(&namespace)?;
     if changes.is_empty() {
         return Err(AppError::Invalid("No changes to apply".into()));
     }

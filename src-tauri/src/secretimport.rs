@@ -1,5 +1,5 @@
-//! Importing keys into a Secret from pasted JSON or `.env` text (dev
-//! namespaces only).
+//! Importing keys into a Secret from pasted JSON or `.env` text (dev and
+//! staging namespaces only).
 //!
 //! Two steps, so nothing is written before the user has seen what it does:
 //! - preview: parse the text and compare it with the live Secret, key by key
@@ -31,7 +31,7 @@ use tauri::State;
 
 use crate::{
     cluster::ClusterState,
-    envedit::{controller_of, managed_by, owning_workload, patch_workload, require_dev, Workload, WorkloadKind},
+    envedit::{controller_of, managed_by, owning_workload, patch_workload, require_dev_or_staging, Workload, WorkloadKind},
     error::{AppError, AppResult},
 };
 
@@ -349,7 +349,7 @@ pub async fn secret_import_preview(
     secret: String,
     text: String,
 ) -> AppResult<ImportPreview> {
-    require_dev(&namespace)?;
+    require_dev_or_staging(&namespace)?;
     let entries = parse_import(&text)?;
     let client = cluster.client().await?;
     let ctx = context(&client, &namespace, &pod, &container, &secret).await?;
@@ -384,7 +384,7 @@ pub async fn secret_import_apply(
     resource_version: Option<String>,
     restart: bool,
 ) -> AppResult<ImportResult> {
-    require_dev(&namespace)?;
+    require_dev_or_staging(&namespace)?;
     let entries = parse_import(&text)?;
     let client = cluster.client().await?;
     let ctx = context(&client, &namespace, &pod, &container, &secret).await?;

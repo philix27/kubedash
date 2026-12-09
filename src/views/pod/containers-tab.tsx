@@ -35,7 +35,7 @@ import {
   containerConfigValues,
   envEditTarget,
   exportContainerEnv,
-  isDevNamespace,
+  isDevOrStaging,
   podMetrics,
   revealContainerSecrets,
   type ConfigEnv,
@@ -254,7 +254,7 @@ function EnvironmentSection({
   init?: boolean;
 }) {
   const rows = useMemo(() => envRows(container), [container]);
-  const dev = isDevNamespace(podRef.namespace);
+  const dev = isDevOrStaging(podRef.namespace);
   const hasSecrets = rows.some((r) => r.source === "secret" || r.source === "envFrom-secret");
   const [query, setQuery] = useState("");
   const [revealed, setRevealed] = useState<RevealedEnv[] | null>(null);
@@ -397,9 +397,9 @@ function EnvironmentSection({
                 ) : (
                   <span
                     className="flex items-center gap-1.5 text-xs text-muted-foreground"
-                    title="Secret values can only be revealed for pods in dev namespaces (a name part that is “dev”, e.g. dev, payments-dev, dev2-api)."
+                    title="Secret values can only be revealed for pods in dev and staging namespaces (a name part that is “dev” or “staging”, e.g. dev, payments-dev, staging)."
                   >
-                    <EyeOff className="size-3.5" /> Secrets hidden (not a dev namespace)
+                    <EyeOff className="size-3.5" /> Secrets hidden (not a dev or staging namespace)
                   </span>
                 ))}
               <Button

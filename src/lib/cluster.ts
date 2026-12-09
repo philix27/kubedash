@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 
 import { cachedFetch, clearCache } from "./cache";
@@ -103,15 +104,17 @@ export function isAppError(err: unknown): err is AppError {
   return typeof err === "object" && err !== null && "code" in err && "message" in err;
 }
 
-// Cached lists belong to one connection, so both of these empty the cache.
+// Cached lists belong to one connection, so both of these empty the caches.
 export const connectCluster = async (credentialId: number, trustFingerprint?: string) => {
   const info = await invoke<ClusterInfo>("connect_cluster", { credentialId, trustFingerprint });
   clearCache();
+  held.clear();
   return info;
 };
 
 export const disconnectCluster = async () => {
   clearCache();
+  held.clear();
   await invoke<void>("disconnect_cluster");
 };
 
@@ -121,18 +124,72 @@ export const connectionStatus = () =>
 
 export const clusterOverview = () => invoke<Overview>("cluster_overview");
 
-/** Raw Kubernetes objects. `namespace` undefined = all namespaces. */
-export const listResources = <T>(kind: ResourceKind, namespace?: string) =>
-  invoke<T[]>("list_resources", { kind, namespace: namespace ?? null });
+// The last copy of each list and the version the backend gave it. Sending the
+// version back lets the backend answer "unchanged" without re-sending the list.
+const held = new Map<string, { version: number; items: unknown[] }>();
 
-export const listNamespaces = () =>
-  invoke<string[]>("list_resources", { kind: "namespaces", namespace: null });
+async function list<T>(kind: ResourceKind | "namespaces", namespace?: string): Promise<T[]> {
+  const key = `resources:${kind}:${namespace ?? "*"}`;
+  const ask = (knownVersion: number | null) =>
+    invoke<{ version: number; items: T[] | null }>("list_resources", {
+      kind,
+      namespace: namespace ?? null,
+      knownVersion,
+    });
+  const known = held.get(key);
+  let reply = await ask(known?.version ?? null);
+  if (reply.items === null) {
+    // Unchanged: hand back the very same array, so nothing that depends on it re-renders.
+    const current = held.get(key);
+    if (current?.version === reply.version) return current.items as T[];
+    // The copy went away meanwhile (a reconnect): ask for the list itself.
+    reply = await ask(null);
+  }
+  const items = reply.items ?? [];
+  held.set(key, { version: reply.version, items });
+  return items;
+}
+
+/**
+ * Kubernetes objects, trimmed by the backend to what lists show (a pod's own
+ * page fetches the pod in full). `namespace` undefined = all namespaces.
+ *
+ * The backend keeps each list up to date from a watch, so this is answered
+ * from its memory. When nothing changed since the last call, the same array
+ * is returned.
+ */
+export const listResources = <T>(kind: ResourceKind, namespace?: string) => list<T>(kind, namespace);
+
+export const listNamespaces = () => list<string>("namespaces");
+
+const CHANGED_EVENT = "kubedash:resources-changed";
+
+/**
+ * Passes the backend's "this list changed" notices on inside this window.
+ * Call once at startup.
+ */
+export function installResourceEvents() {
+  listen<string>("resources-changed", (e) =>
+    window.dispatchEvent(new CustomEvent(CHANGED_EVENT, { detail: e.payload })),
+  ).catch(() => {
+    // Without notices, lists still refresh on their timer.
+  });
+}
+
+/** Runs `onChange` when the cluster reports a change to the list behind `key`. */
+export function onResourcesChanged(key: string, onChange: () => void): () => void {
+  const handler = (e: Event) => {
+    if ((e as CustomEvent<string>).detail === key) onChange();
+  };
+  window.addEventListener(CHANGED_EVENT, handler);
+  return () => window.removeEventListener(CHANGED_EVENT, handler);
+}
 
 // --- client cache -----------------------------------------------------------
 
 /** Cache keys, for `usePolling`'s `cacheKey`. */
 export const OVERVIEW_KEY = "overview";
-export const NAMESPACES_KEY = "namespaces";
+export const NAMESPACES_KEY = "resources:namespaces:*";
 export const resourcesKey = (kind: ResourceKind, namespace?: string) => `resources:${kind}:${namespace ?? "*"}`;
 
 /** Kinds that change by the second; the rest are refreshed less often. */
